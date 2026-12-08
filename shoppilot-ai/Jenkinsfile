@@ -28,7 +28,7 @@ pipeline {
     REPO_URL       = 'https://github.com/mujtabahussainjoo/my-ai-apps.git'
     BUILDCTL       = 'buildctl --addr tcp://localhost:1234'
     IMAGE_TAG      = "${env.GIT_COMMIT ? env.GIT_COMMIT.take(7) : 'unknown'}-${env.BUILD_NUMBER}"
-    DOCKER_CONFIG  = '/root/.docker'
+    IMGOUT         = '/home/jenkins/agent/imgout'
   }
 
   stages {
@@ -96,12 +96,12 @@ pipeline {
           images.each { img ->
             echo "Building ${img.name}:${IMAGE_TAG}"
             sh """
-              ${BUILDCTL} build \
+              mkdir -p ${IMGOUT} && ${BUILDCTL} build \
                 --frontend dockerfile.v0 \
                 --local context=${APP_DIR} \
                 --local dockerfile=${APP_DIR}/infrastructure/docker \
                 --opt filename=${img.dockerfile} \
-                --output type=oci,dest=/workspace/${img.name}.tar
+                --output type=oci,dest=${IMGOUT}/${img.name}.tar
             """
           }
         }
@@ -115,7 +115,7 @@ pipeline {
           ['backend', 'worker', 'frontend', 'widget'].each { name ->
             sh """
               trivy image \
-                --input /workspace/${name}.tar \
+                --input ${IMGOUT}/${name}.tar \
                 --severity HIGH,CRITICAL \
                 --ignore-unfixed \
                 --exit-code 1 \
@@ -134,7 +134,7 @@ pipeline {
           ['backend', 'worker', 'frontend', 'widget'].each { name ->
             echo "Pushing shopilotai/${name}:${IMAGE_TAG}"
             sh """
-              ${BUILDCTL} build \
+              mkdir -p ${IMGOUT} && ${BUILDCTL} build \
                 --frontend dockerfile.v0 \
                 --local context=${APP_DIR} \
                 --local dockerfile=${APP_DIR}/infrastructure/docker \
@@ -178,7 +178,7 @@ pipeline {
     always {
       script {
         if (env.SKIP_BUILD != 'true') {
-          sh 'rm -f /workspace/*.tar || true'
+          sh 'rm -rf ${IMGOUT} || true'
         }
       }
     }

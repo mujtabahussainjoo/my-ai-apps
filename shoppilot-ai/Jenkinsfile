@@ -101,7 +101,7 @@ pipeline {
                 --local context=${APP_DIR} \
                 --local dockerfile=${APP_DIR}/infrastructure/docker \
                 --opt filename=${img.dockerfile} \
-                --output type=oci,dest=${IMGOUT}/${img.name}.tar
+                --output type=docker,dest=${IMGOUT}/${img.name}.tar
             """
           }
         }

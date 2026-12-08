@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: shoppilot
+  labels:
+    app: worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: worker }
+  template:
+    metadata:
+      labels: { app: worker }
+    spec:
+      containers:
+        - name: worker
+          image: 626777122595.dkr.ecr.ap-south-1.amazonaws.com/shopilotai/worker:v0-init
+          env:
+            - name: APP_ENV
+              value: production
+            - name: REDIS_URL
+              value: redis://redis.shoppilot.svc.cluster.local:6379/0
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits: { cpu: "1", memory: 1Gi }

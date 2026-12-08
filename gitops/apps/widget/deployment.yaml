@@ -1,0 +1,22 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: widget
+  namespace: shoppilot
+  labels:
+    app: widget
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: widget }
+  template:
+    metadata:
+      labels: { app: widget }
+    spec:
+      containers:
+        - name: widget
+          image: 626777122595.dkr.ecr.ap-south-1.amazonaws.com/shopilotai/widget:v0-init
+          ports: [{ containerPort: 80 }]
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }

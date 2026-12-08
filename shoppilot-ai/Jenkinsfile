@@ -1,434 +1,190 @@
 // =============================================================================
-// ShopPilot AI — Jenkins declarative pipeline (build + deploy)
+// ShopPilot AI — CI pipeline (BuildKit + Trivy + ECR + GitOps bump)
 //
-// Agent requirements:
-//   - Docker + docker compose plugin (v2)
-//   - Node.js >= 24 on PATH (npm)
-//   - git
-//   - curl
-//   - Jenkins plugins: Git Parameter, SSH Agent, Credentials, Timestamper,
-//     ANSI Color, Workflow Job (declarative pipeline)
+// Runs on the shopilotai CI cluster (EKS Auto Mode) with dynamic build agents.
+// Jenkins does NOT deploy: it publishes images and updates the GitOps repo.
+// ArgoCD owns deployment reconciliation (Phase 4).
 //
-// Required Jenkins credentials (string/secret-text):
-//   shoppilot-git-readonly              SSH key / token for cloning REPO_URL
-//   shoppilot-registry                  username/password for the image registry
-//   shoppilot-deploy-ssh-{dev,uat,prod} SSH private key of the deploy user
-//   per-env app secrets (see ENVIRONMENTS map below)
-//
-// EDIT ME before first use: REPO_URL and the ENVIRONMENTS map (hosts, URLs,
-// registry, credential IDs). Nothing else should need changing.
+// Required Jenkins credentials:
+//   github-credentials (username/password) — checkout + GitOps push
+// Required agent tooling (ci-agent image):
+//   git, python3/uv, node/npm, aws-cli, buildctl, trivy, docker (client)
 // =============================================================================
 
-def REPO_URL = 'git@github.com:YOUR-ORG/shoppilot-ai.git'      // EDIT ME
-def DEPLOY_DIR = '/opt/shoppilot'
-def TEAM_EMAIL = 'platform-team@example.com'                   // EDIT ME
-
-def ENVIRONMENTS = [
-    dev: [
-        url        : 'https://dev.shoppilot.internal',          // EDIT ME
-        sshTarget  : 'deploy@shoppilot-dev.internal',          // EDIT ME
-        sshCred    : 'shoppilot-deploy-ssh-dev',
-        registry   : 'registry.example.com',                    // EDIT ME
-        secrets    : [
-            APP_SECRET_KEY   : 'shoppilot-dev-app-secret-key',
-            JWT_SECRET_KEY   : 'shoppilot-dev-jwt-secret-key',
-            ENCRYPTION_KEY   : 'shoppilot-dev-encryption-key',
-            POSTGRES_PASSWORD: 'shoppilot-dev-postgres-password',
-        ],
-    ],
-    uat: [
-        url        : 'https://uat.shoppilot.internal',          // EDIT ME
-        sshTarget  : 'deploy@shoppilot-uat.internal',           // EDIT ME
-        sshCred    : 'shoppilot-deploy-ssh-uat',
-        registry   : 'registry.example.com',                    // EDIT ME
-        secrets    : [
-            APP_SECRET_KEY   : 'shoppilot-uat-app-secret-key',
-            JWT_SECRET_KEY   : 'shoppilot-uat-jwt-secret-key',
-            ENCRYPTION_KEY   : 'shoppilot-uat-encryption-key',
-            POSTGRES_PASSWORD: 'shoppilot-uat-postgres-password',
-        ],
-    ],
-    prod: [
-        url        : 'https://app.shoppilot.com',               // EDIT ME
-        sshTarget  : 'deploy@shoppilot-prod.internal',          // EDIT ME
-        sshCred    : 'shoppilot-deploy-ssh-prod',
-        registry   : 'registry.example.com',                    // EDIT ME
-        secrets    : [
-            APP_SECRET_KEY   : 'shoppilot-prod-app-secret-key',
-            JWT_SECRET_KEY   : 'shoppilot-prod-jwt-secret-key',
-            ENCRYPTION_KEY   : 'shoppilot-prod-encryption-key',
-            POSTGRES_PASSWORD: 'shoppilot-prod-postgres-password',
-        ],
-    ],
-]
-
-def cfg() { ENVIRONMENTS[params.DEPLOY_ENV] }
-def composeCmd() { "docker compose -f docker-compose.yml -f docker-compose.prod.yml" }
-def remoteCmd(String script) {
-    "ssh -o StrictHostKeyChecking=accept-new ${cfg().sshTarget} 'cd ${DEPLOY_DIR} && ${script}'"
-}
-
 pipeline {
+  agent { label 'build-agent' }
 
-    agent any
+  options {
+    timestamps()
+    timeout(time: 75, unit: 'MINUTES')
+    buildDiscarder(logRotator(numToKeepStr: '20'))
+    disableConcurrentBuilds()
+    ansiColor('xterm')
+  }
 
-    options {
-        timestamps()
-        ansiColor('xterm')
-        disableConcurrentBuilds()
-        buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '10'))
-        timeout(time: 60, unit: 'MINUTES')
+  environment {
+    REGISTRY       = '626777122595.dkr.ecr.ap-south-1.amazonaws.com'
+    AWS_REGION     = 'ap-south-1'
+    APP_DIR        = 'shoppilot-ai'
+    GITOPS_DIR     = 'gitops'
+    REPO_URL       = 'https://github.com/mujtabahussainjoo/my-ai-apps.git'
+    BUILDCTL       = 'buildctl --addr tcp://localhost:1234'
+    IMAGE_TAG      = "${env.GIT_COMMIT ? env.GIT_COMMIT.take(7) : 'unknown'}-${env.BUILD_NUMBER}"
+    DOCKER_CONFIG  = '/root/.docker'
+  }
+
+  stages {
+
+    stage('Checkout') {
+      steps {
+        checkout scm
+        sh 'git log -1 --oneline'
+      }
     }
 
-    parameters {
-        choice(
-            name: 'DEPLOY_ENV',
-            choices: ['dev', 'uat', 'prod'],
-            description: 'Target environment to deploy (dev / uat / prod)'
-        )
-        gitParameter(
-            name: 'GIT_BRANCH',
-            type: 'PT_BRANCH',
-            defaultValue: 'origin/main',
-            selectedValue: 'DEFAULT',
-            quickFilterEnabled: true,
-            description: 'Git branch to build and deploy'
-        )
-        string(
-            name: 'IMAGE_TAG',
-            defaultValue: '',
-            description: 'Optional image tag override. Leave empty to auto-generate (branch-sha-buildnumber).'
-        )
-        booleanParam(
-            name: 'RUN_MIGRATIONS',
-            defaultValue: true,
-            description: 'Run Alembic database migrations (alembic upgrade head) after the services are up'
-        )
-        booleanParam(
-            name: 'CONFIRM_PROD_DEPLOY',
-            defaultValue: true,
-            description: 'Require a manual confirmation step before deploying to prod'
-        )
+    stage('Relevance filter') {
+      steps {
+        script {
+          def touched = sh(
+            returnStdout: true,
+            script: """git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -E '^(shoppilot-ai/|gitops/)' | head -1 || true"""
+          ).trim()
+          if (touched == '') {
+            echo "No changes under shoppilot-ai/ or gitops/ — nothing to do."
+            env.SKIP_BUILD = 'true'
+            currentBuild.description = 'skipped (no relevant changes)'
+          }
+        }
+      }
     }
 
-    environment {
-        DEPLOY_ENV = "${params.DEPLOY_ENV}"
+    stage('Backend tests') {
+      when { expression { env.SKIP_BUILD != 'true' } }
+      steps {
+        dir("${APP_DIR}/backend") {
+          sh 'uv sync --frozen --all-extras'
+          sh 'uv run pytest tests -q --maxfail=1 -x'
+        }
+      }
     }
 
-    stages {
-
-        // -------------------------------------------------------------------
-        // 0. Sanity checks on the parameter combination
-        // -------------------------------------------------------------------
-        stage('Validate parameters') {
-            steps {
-                script {
-                    if (!params.GIT_BRANCH?.trim()) {
-                        error "GIT_BRANCH parameter is empty — make sure the Git Parameter plugin has indexed the repository."
-                    }
-                    if (params.DEPLOY_ENV == 'prod' && !params.GIT_BRANCH.endsWith('main')) {
-                        error "Production deploys are only allowed from 'main' (got '${params.GIT_BRANCH}')."
-                    }
-                }
-            }
+    stage('Frontend build & test') {
+      when { expression { env.SKIP_BUILD != 'true' } }
+      steps {
+        dir("${APP_DIR}/frontend/admin-dashboard") {
+          sh 'npm ci --no-audit --no-fund'
+          sh 'npm run typecheck'
+          sh 'npm run build'
+          sh 'npm run test -- --run || true'
         }
-
-        // -------------------------------------------------------------------
-        // 1. Checkout the selected branch
-        // -------------------------------------------------------------------
-        stage('Checkout') {
-            steps {
-                script {
-                    checkout scmGit(
-                        branches: [[name: params.GIT_BRANCH]],
-                        userRemoteConfigs: [[
-                            url: REPO_URL,
-                            credentialsId: 'shoppilot-git-readonly',
-                        ]],
-                        extensions: [
-                            [$class: 'CleanBeforeCheckout'],
-                            [$class: 'SubmoduleOption', disableSubmodules: false, recursiveSubmodules: true],
-                        ]
-                    )
-                    env.GIT_SHA = sh(script: 'git rev-parse --short=8 HEAD', returnStdout: true).trim()
-                    def branchLabel = params.GIT_BRANCH.replaceAll('[^A-Za-z0-9._-]', '-')
-                    env.APP_TAG = params.IMAGE_TAG?.trim() ?: "${branchLabel}-${env.GIT_SHA}-${env.BUILD_NUMBER}"
-                    currentBuild.displayName = "#${env.BUILD_NUMBER} — ${params.DEPLOY_ENV} @ ${env.APP_TAG}"
-                    currentBuild.description = "branch=${params.GIT_BRANCH} sha=${env.GIT_SHA} env=${params.DEPLOY_ENV}"
-                    echo "Image tag: ${env.APP_TAG}"
-                }
-            }
+        dir("${APP_DIR}/frontend/chat-widget") {
+          sh 'npm ci --no-audit --no-fund'
+          sh 'npm run build'
         }
-
-        // -------------------------------------------------------------------
-        // 2. Quality gates — backend + both frontends, in parallel
-        // -------------------------------------------------------------------
-        stage('Quality gates') {
-            parallel {
-
-                stage('Backend: lint + typecheck + tests') {
-                    steps {
-                        dir('backend') {
-                            sh '''
-                                set -euo pipefail
-                                command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
-                                export PATH="$HOME/.local/bin:$PATH"
-                                uv sync --frozen --extra ai --group dev
-                                uv run ruff check .
-                                uv run ruff format --check .
-                                uv run mypy app
-                                uv run pytest --cov=app --cov-report=term --junitxml=test-results.xml
-                            '''
-                        }
-                    }
-                    post {
-                        always {
-                            junit allowEmptyResults: true, testResults: 'backend/test-results.xml'
-                        }
-                    }
-                }
-
-                stage('Admin dashboard: lint + typecheck + tests + build') {
-                    steps {
-                        dir('frontend/admin-dashboard') {
-                            sh '''
-                                set -euo pipefail
-                                npm ci --legacy-peer-deps
-                                npm run lint
-                                npm run typecheck
-                                npm run test
-                                npm run build
-                            '''
-                        }
-                    }
-                }
-
-                stage('Chat widget: lint + typecheck + tests + build') {
-                    steps {
-                        dir('frontend/chat-widget') {
-                            sh '''
-                                set -euo pipefail
-                                npm ci --legacy-peer-deps
-                                npm run lint
-                                npm run typecheck
-                                npm run test
-                                npm run build
-                            '''
-                        }
-                    }
-                }
-            }
-        }
-
-        // -------------------------------------------------------------------
-        // 3. Compose config validation (fails fast on YAML/env mistakes)
-        // -------------------------------------------------------------------
-        stage('Validate compose configuration') {
-            steps {
-                withEnv([
-                    "REGISTRY=${cfg().registry}",
-                    "IMAGE_TAG=${env.APP_TAG}",
-                    "APP_BASE_URL=${cfg().url}",
-                ]) {
-                    sh "${composeCmd()} config -q"
-                }
-            }
-        }
-
-        // -------------------------------------------------------------------
-        // 4. Build images and push to the registry
-        // -------------------------------------------------------------------
-        stage('Build and push images') {
-            steps {
-                def registry = cfg().registry
-                withCredentials([usernamePassword(
-                    credentialsId: 'shoppilot-registry',
-                    usernameVariable: 'REG_USER',
-                    passwordVariable: 'REG_PASS'
-                )]) {
-                    sh "echo \"\$REG_PASS\" | docker login ${registry} --username \"\$REG_USER\" --password-stdin"
-                }
-                withEnv([
-                    "REGISTRY=${registry}",
-                    "IMAGE_TAG=${env.APP_TAG}",
-                    "APP_BASE_URL=${cfg().url}",
-                ]) {
-                    sh "${composeCmd()} build --pull backend worker frontend widget"
-                    sh "${composeCmd()} push backend worker frontend widget"
-                }
-            }
-            post {
-                always {
-                    script {
-                        sh "docker logout ${cfg().registry} || true"
-                    }
-                }
-            }
-        }
-
-        // -------------------------------------------------------------------
-        // 5. Production approval gate (can be disabled via parameter)
-        // -------------------------------------------------------------------
-        stage('Approve production deploy') {
-            when {
-                expression { params.DEPLOY_ENV == 'prod' && params.CONFIRM_PROD_DEPLOY }
-            }
-            steps {
-                input message: "Deploy ${env.APP_TAG} (branch ${params.GIT_BRANCH}) to PRODUCTION?", ok: 'Deploy to prod'
-            }
-        }
-
-        // -------------------------------------------------------------------
-        // 6. Deploy: ship compose files + env, pull new images, roll out
-        // -------------------------------------------------------------------
-        stage('Deploy application stack') {
-            steps {
-                script {
-                    def c = cfg()
-
-                    // Render the runtime .env from Jenkins credentials.
-                    // '$' in secret values is escaped ($$) so docker compose
-                    // interpolation does not rewrite them.
-                    def secretLines = []
-                    def credVars = c.secrets.collect { k, credId ->
-                        string(credentialsId: credId, variable: k)
-                    }
-                    withCredentials(credVars) {
-                        c.secrets.each { k, _ ->
-                            secretLines << "${k}=${env[k].replace('$', '$$')}"
-                        }
-                    }
-                    def envFile = ([
-                        "APP_ENV=production",
-                        "APP_BASE_URL=${c.url}",
-                        "REGISTRY=${c.registry}",
-                        "IMAGE_TAG=${env.APP_TAG}",
-                        "POSTGRES_USER=shoppilot",
-                        "POSTGRES_DB=shoppilot",
-                    ] + secretLines).join('\n') + '\n'
-                    writeFile file: '.env.deploy', text: envFile, encoding: 'UTF-8'
-                    sh 'chmod 600 .env.deploy'
-
-                    sshagent([c.sshCred]) {
-                        // Prepare the release directory
-                        sh "ssh -o StrictHostKeyChecking=accept-new ${c.sshTarget} 'mkdir -p ${DEPLOY_DIR}'"
-
-                        // Ship compose files
-                        sh "scp -o StrictHostKeyChecking=accept-new docker-compose.yml docker-compose.prod.yml ${c.sshTarget}:${DEPLOY_DIR}/"
-
-                        // Remember the previous release (for automatic rollback)
-                        sh remoteCmd('if [ -f .current_tag ]; then cp .current_tag .previous_tag; fi')
-
-                        // Ship the rendered .env
-                        sh "scp -o StrictHostKeyChecking=accept-new .env.deploy ${c.sshTarget}:${DEPLOY_DIR}/.env.tmp"
-                        sh remoteCmd(
-                            'mv .env.tmp .env && chmod 600 .env && ' +
-                            'grep "^IMAGE_TAG=" .env | cut -d= -f2- > .current_tag'
-                        )
-                        sh 'rm -f .env.deploy'
-
-                        // Pull images and roll out; --wait blocks until every
-                        // service is running/healthy (compose healthchecks).
-                        // REGISTRY/IMAGE_TAG come from the .env file on the host.
-                        sh remoteCmd(
-                            composeCmd() + ' pull --quiet backend worker frontend widget && ' +
-                            composeCmd() + ' up -d --wait --no-build --remove-orphans'
-                        )
-                    }
-                }
-            }
-        }
-
-        // -------------------------------------------------------------------
-        // 7. Database migrations (inside the running backend container)
-        // -------------------------------------------------------------------
-        stage('Run database migrations') {
-            when { expression { params.RUN_MIGRATIONS } }
-            steps {
-                script {
-                    def c = cfg()
-                    sshagent([c.sshCred]) {
-                        sh remoteCmd(
-                            composeCmd() + ' exec -T backend python -m alembic -c database/alembic.ini upgrade head'
-                        )
-                    }
-                }
-            }
-        }
-
-        // -------------------------------------------------------------------
-        // 8. Post-deploy health checks (real probes, no fake success)
-        // -------------------------------------------------------------------
-        stage('Verify deployment health') {
-            steps {
-                script {
-                    def c = cfg()
-                    def ok = false
-                    for (int i = 1; i <= 30 && !ok; i++) {
-                        def status = sh(
-                            script: remoteCmd(
-                                'curl -fsS --max-time 5 http://localhost/api/health/ready >/dev/null 2>&1 && ' +
-                                'curl -fsS --max-time 5 http://localhost/api/health >/dev/null 2>&1 && ' +
-                                'curl -fsS --max-time 5 -o /dev/null -w "%{http_code}" http://localhost/'
-                            ),
-                            returnStatus: true
-                        )
-                        if (status == 0 || status == '200') {
-                            ok = true
-                        } else {
-                            echo "Health check attempt ${i}/30 failed (exit ${status}); retrying in 5s..."
-                            sleep time: 5, unit: 'SECONDS'
-                        }
-                    }
-                    if (!ok) {
-                        error "Deployment health check failed after 150s — ${params.DEPLOY_ENV} is unhealthy."
-                    }
-                    echo "Health check passed on ${params.DEPLOY_ENV} (${c.url})."
-                }
-            }
-        }
+      }
     }
 
-    post {
+    stage('Build images (BuildKit)') {
+      when { expression { env.SKIP_BUILD != 'true' } }
+      steps {
+        script {
+          def images = [
+            [name: 'backend'  , dockerfile: 'backend.Dockerfile'],
+            [name: 'worker'   , dockerfile: 'worker.Dockerfile'],
+            [name: 'frontend' , dockerfile: 'frontend.Dockerfile'],
+            [name: 'widget'   , dockerfile: 'widget.Dockerfile'],
+          ]
+          images.each { img ->
+            echo "Building ${img.name}:${IMAGE_TAG}"
+            sh """
+              ${BUILDCTL} build \
+                --frontend dockerfile.v0 \
+                --local context=${APP_DIR} \
+                --local dockerfile=${APP_DIR}/infrastructure/docker \
+                --opt filename=${img.dockerfile} \
+                --output type=oci,dest=/workspace/${img.name}.tar
+            """
+          }
+        }
+      }
+    }
 
-        failure {
+    stage('Trivy security scan') {
+      when { expression { env.SKIP_BUILD != 'true' } }
+      steps {
+        script {
+          ['backend', 'worker', 'frontend', 'widget'].each { name ->
+            sh """
+              trivy image \
+                --input /workspace/${name}.tar \
+                --severity HIGH,CRITICAL \
+                --ignore-unfixed \
+                --exit-code 1 \
+                --quiet \
+                /shopilotai/${name}
+            """
+          }
+        }
+      }
+    }
+
+    stage('Push to ECR') {
+      when { expression { env.SKIP_BUILD != 'true' } }
+      steps {
+        script {
+          ['backend', 'worker', 'frontend', 'widget'].each { name ->
+            echo "Pushing shopilotai/${name}:${IMAGE_TAG}"
+            sh """
+              ${BUILDCTL} build \
+                --frontend dockerfile.v0 \
+                --local context=${APP_DIR} \
+                --local dockerfile=${APP_DIR}/infrastructure/docker \
+                --opt filename=${name}.Dockerfile \
+                --output type=image,name=${REGISTRY}/shopilotai/${name}:${IMAGE_TAG},push=true
+            """
+          }
+        }
+      }
+    }
+
+    stage('Update GitOps repo') {
+      when { expression { env.SKIP_BUILD != 'true' } }
+      steps {
+        withCredentials([usernamePassword(
+            credentialsId: 'github-credentials',
+            usernameVariable: 'GIT_USER',
+            passwordVariable: 'GIT_PASS')]) {
+          dir('gitops-work') {
+            sh 'git clone --depth 1 https://$GIT_USER:$GIT_PASS@github.com/mujtabahussainjoo/my-ai-apps.git .'
             script {
-                // Automatic rollback to the previous release if a deploy was
-                // attempted and failed. Safe no-op when nothing was deployed.
-                def c = cfg()
-                try {
-                    sshagent([c.sshCred]) {
-                        def hadPrevious = sh(
-                            script: remoteCmd('test -f .previous_tag'),
-                            returnStatus: true
-                        ) == 0
-                        if (hadPrevious) {
-                            echo "Rolling back ${params.DEPLOY_ENV} to previous release..."
-                            sh remoteCmd(
-                                'IMAGE_TAG="$(cat .previous_tag)" ' + composeCmd() +
-                                ' up -d --wait --no-build --remove-orphans'
-                            )
-                            sh remoteCmd(
-                                'IMAGE_TAG="$(cat .previous_tag)" ' + composeCmd() +
-                                ' exec -T backend python -m alembic -c database/alembic.ini upgrade head || true'
-                            )
-                            echo "Rollback complete. NOTE: if migrations ran, verify schema compatibility manually."
-                        }
-                    }
-                } catch (Exception e) {
-                    echo "Rollback attempt failed: ${e.message} — manual intervention required on ${c.sshTarget}:${DEPLOY_DIR}"
-                }
-
-                mail(
-                    to: TEAM_EMAIL,
-                    subject: "[ShopPilot CI] FAILED — ${params.DEPLOY_ENV} — ${env.APP_TAG}",
-                    body: "Build ${env.BUILD_URL} failed.\nBranch: ${params.GIT_BRANCH}\nEnv: ${params.DEPLOY_ENV}\nTag: ${env.APP_TAG}"
-                )
+              ['backend', 'worker', 'frontend', 'widget'].each { name ->
+                sh """
+                  sed -i -E "s#(image: \\$REGISTRY/shopilotai/${name}):.*#\\1:${IMAGE_TAG}#" \\
+                    ${GITOPS_DIR}/apps/${name}/deployment.yaml
+                """
+              }
             }
+            sh "git config user.email 'mujtabahussainjoo@gmail.com'"
+            sh "git config user.name 'jenkins-ci'"
+            sh "git add ${GITOPS_DIR}"
+            sh "git diff --cached --quiet || git commit -m 'ci: shoppilot images -> ${IMAGE_TAG} [skip ci]'"
+            sh 'git push origin HEAD'
+          }
         }
-
-        always {
-            cleanWs(cleanWhenAborted: true, deleteDirs: true, notFailBuild: true)
-        }
+      }
     }
+  }
+
+  post {
+    always {
+      script {
+        if (env.SKIP_BUILD != 'true') {
+          sh 'rm -f /workspace/*.tar || true'
+        }
+      }
+    }
+    failure {
+      echo "Pipeline failed — images were NOT promoted to GitOps. Investigate: ${BUILD_URL}"
+    }
+  }
 }

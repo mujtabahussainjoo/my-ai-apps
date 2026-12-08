@@ -38,14 +38,12 @@ def runInContainer(String image, String dir, String script, String extraArgs = '
 }
 
 def gateEcomBot() {
-    def net = "ci-ecom-${env.BUILD_NUMBER}"
     def db = "ci-ecom-db-${env.BUILD_NUMBER}"
     try {
         sh """
             set -eu
-            docker network create '${net}' >/dev/null 2>&1 || true
             docker rm -f '${db}' >/dev/null 2>&1 || true
-            docker run -d --name '${db}' --network '${net}' \
+            docker run -d --name '${db}' \
               -e POSTGRES_USER=ecombot \
               -e POSTGRES_PASSWORD=ecombot \
               -e POSTGRES_DB=ecombot \
@@ -60,6 +58,13 @@ def gateEcomBot() {
             docker logs '${db}' >&2 || true
             exit 1
         """
+        def dbIp = sh(
+            returnStdout: true,
+            script: "docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' '${db}'"
+        ).trim()
+        if (!dbIp) {
+            error("Could not determine PostgreSQL container IP for ${db}")
+        }
         runInContainer('python:3.12-slim', 'app/ecom-bot', '''
 python -m pip install --user --quiet uv
 export PATH="$HOME/.local/bin:$PATH"
@@ -69,9 +74,9 @@ uv run ruff format --check .
 uv run alembic upgrade head
 mkdir -p ci-reports
 uv run pytest -q --junitxml=ci-reports/pytest.xml
-''', "--network '${net}' -e DATABASE__URL=postgresql+asyncpg://ecombot:ecombot@${db}:5432/ecombot")
+''', "-e DATABASE__URL=postgresql+asyncpg://ecombot:ecombot@${dbIp}:5432/ecombot")
     } finally {
-        sh "docker rm -f '${db}' >/dev/null 2>&1 || true; docker network rm '${net}' >/dev/null 2>&1 || true"
+        sh "docker rm -f '${db}' >/dev/null 2>&1 || true"
     }
 }
 

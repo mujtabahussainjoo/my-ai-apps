@@ -42,6 +42,7 @@ services:
     networks: [internal]
 
   backend:
+    image: ${REGISTRY:-localhost}/shoppilot/backend:${IMAGE_TAG:-dev}
     build: *backend-build
     restart: unless-stopped
     depends_on:
@@ -73,6 +74,7 @@ services:
     networks: [internal]
 
   worker:
+    image: ${REGISTRY:-localhost}/shoppilot/worker:${IMAGE_TAG:-dev}
     build:
       context: .
       dockerfile: infrastructure/docker/worker.Dockerfile
@@ -95,6 +97,7 @@ services:
     networks: [internal]
 
   frontend:
+    image: ${REGISTRY:-localhost}/shoppilot/frontend:${IMAGE_TAG:-dev}
     build:
       context: .
       dockerfile: infrastructure/docker/frontend.Dockerfile
@@ -109,6 +112,7 @@ services:
     networks: [internal]
 
   widget:
+    image: ${REGISTRY:-localhost}/shoppilot/widget:${IMAGE_TAG:-dev}
     build:
       context: .
       dockerfile: infrastructure/docker/widget.Dockerfile

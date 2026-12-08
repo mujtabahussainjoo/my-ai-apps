@@ -66,7 +66,7 @@ backend-test:
 
 ## backend-migrate: Apply Alembic migrations (inside Docker or local DB)
 backend-migrate:
-	cd backend cd backend && uv run alembic upgrade headcd backend && uv run alembic upgrade head uv run alembic -c database/alembic.ini upgrade head
+	cd backend && uv run alembic -c database/alembic.ini upgrade head
 
 ## frontend-install: Install admin dashboard dependencies
 frontend-install:

@@ -32,7 +32,7 @@ language toolchains run inside the build containers:
 
 | App | Runtime container | Gates |
 | --- | --- | --- |
-| `ecom-bot` | `python:3.12-slim` | `uv sync --frozen`, Ruff lint + format check, pytest |
+| `ecom-bot` | `python:3.12-slim` + `pgvector/pgvector:pg16` | Postgres readiness, `uv sync --frozen`, Ruff lint + format check, Alembic, pytest |
 | `jail-break` | `node:20-alpine` | `npm ci`, TypeScript build |
 | `my-exam` | `node:20-alpine` | `npm ci`, ESLint, Next.js production build |
 | `my-finance` | `python:3.12-slim` | Ruff lint + format check, pytest, non-blocking mypy |
@@ -220,6 +220,12 @@ memory limits). Each app is wrapped in `catchError`:
   `UNSTABLE`.
 - Remaining apps still run, so you get a complete report in one build.
 
+The `ecom-bot` gate starts a `pgvector/pgvector:pg16` container on the default
+bridge, waits for `pg_isready`, reads its IP with `docker inspect`, passes
+`DATABASE__URL` to the gate container, runs `alembic upgrade head`, and removes
+the database container in `finally`. Using the default bridge avoids the
+intermittent outbound/DNS failures seen with per-build custom networks.
+
 ### Build Images
 
 Runs only when all quality gates passed and the app changed. Each image is
@@ -239,8 +245,10 @@ tagged with both the build number and `dev02`:
 
 Controlled by the `DEPLOY_TARGET` parameter. Deployment only runs when the
 build result is `SUCCESS`. The stage uses the `:dev02` image produced by
-`Build Images`; if the selected app did not change in this build, it deploys the
-existing `:dev02` image (use `FORCE_BUILD=true` to rebuild it first).
+`Build Images`. If the selected app did not change in this build, it deploys
+the existing `:dev02` image. When there is no new commit, the pipeline exits
+before the Deploy stage; use `FORCE_BUILD=true` to run gates, rebuild images,
+and exercise deployment.
 
 - `none` (default) — no deployment.
 - `ecom-bot` — `docker compose -f app/ecom-bot/docker-compose.yml up -d`.
@@ -364,54 +372,58 @@ the job on restart.
 
 ---
 
-## 9. Verified results (build #20, commit `294edaf`)
+## 9. Verified results (build #103 and #105, commit `e1157c0`)
 
-The pipeline was verified with a forced build (`FORCE_BUILD=true`) at commit
-`294edaf73c105046977a0300a06d11e69231a6ea`. Build #20 started at 15:53:24 UTC
-and finished at 15:59:37 UTC (about 6 minutes 13 seconds) with result
-`UNSTABLE`. A normal timer poll with no new commit (build #2) finishes in about
-14 seconds with `SUCCESS`.
+The gate fixes were committed as `e1157c0` and verified on `dev02`.
+
+### Build #103 — gates and images
+
+Build #103 (`FORCE_BUILD=true`, `DEPLOY_TARGET=none`) finished `SUCCESS` in
+about 40 minutes 20 seconds. All six app gates passed. The `ecom-bot` gate
+started a Postgres container on the default bridge, passed its IP to the gate
+container, applied Alembic migrations, and ran pytest. The Build Images stage
+produced:
+
+- `myai-apps/ecom-bot:103` and `:dev02`
+- `myai-apps/my-exam:103` and `:dev02`
+- `myai-apps/my-finance-api:103` and `:dev02`
+- `myai-apps/my-finance-worker:103` and `:dev02`
+- `myai-apps/my-pa:103` and `:dev02`
+- `myai-apps/nexa-backend:103` and `:dev02`
+- `myai-apps/nexa-frontend:103` and `:dev02`
+
+The Deploy stage was skipped because `DEPLOY_TARGET=none`.
+
+### Build #105 — deploy stage
+
+Build #105 (`FORCE_BUILD=true`, `DEPLOY_TARGET=my-pa`) finished `SUCCESS` in
+about 7 minutes 44 seconds. All gates passed, the cached images were rebuilt
+and tagged for build 105 and `dev02`, and the Deploy stage ran
+`docker run --rm myai-apps/my-pa:dev02` successfully.
+
+### Build #104 — no-op poll
+
+Build #104 (`DEPLOY_TARGET=my-pa`, `FORCE_BUILD=false`) exited successfully in
+seconds because there was no new commit. The pipeline short-circuits before the
+Deploy stage when there is nothing new to build; use `FORCE_BUILD=true` to
+exercise gates, images, and deploy.
 
 | Gate | Result | Notes |
 | --- | --- | --- |
-| `ecom-bot` Ruff lint/format | pass | |
-| `ecom-bot` pytest | fail | `tests/unit/test_health.py::test_ready_ok` returns `503` because no Postgres is reachable in the CI container. Integration tests skip for the same reason. |
-| `jail-break` build | pass | |
-| `my-exam` ESLint | fail | `react-hooks/set-state-in-effect` in `src/components/diagnostics-panel.tsx:59`. |
-| `my-exam` build | pass | Next.js production build compiles. |
-| `my-finance` Ruff check | pass | |
-| `my-finance` Ruff format check | fail | `src/app.py` is not formatted (missing trailing newline after `# Your app code here`). pytest does not run after this failure. |
-| `my-pa` pytest | pass | 57 tests pass. |
-| `nexa-pilot-ai` backend | pass | Ruff, mypy, and 114 pytest tests pass. The `python:3.12` image is used because `python:3.12-slim` does not include `git`, which `tests/security/test_security.py::test_allowed_command_runs_without_a_shell` needs. |
-| `nexa-pilot-ai` frontend typecheck | pass | |
-| `nexa-pilot-ai` frontend vitest | fail | `src/lib/api.test.ts` → "rejects HTML from the wrong origin instead of returning null data": `TypeError: Body is unusable: Body has already been read`. `npm run build` does not run after the test failure. |
+| `ecom-bot` | pass | Postgres on the default bridge, Alembic, Ruff, pytest. |
+| `jail-break` | pass | TypeScript build. |
+| `my-exam` | pass | ESLint and Next.js production build. |
+| `my-finance` | pass | Ruff, 296 pytest tests (8 skipped), non-blocking mypy. |
+| `my-pa` | pass | 57 pytest tests. |
+| `nexa-pilot-ai` backend | pass | Ruff, non-blocking mypy, 114 pytest tests. The `python:3.12` image is used because `python:3.12-slim` lacks `git`, which `tests/security/test_security.py::test_allowed_command_runs_without_a_shell` needs. |
+| `nexa-pilot-ai` frontend | pass | Typecheck, 10 vitest tests, production build. |
 
-The overall build is `UNSTABLE` (yellow), not `SUCCESS` (green), because the
-pipeline reports real app-level failures. Because at least one gate failed, the
-Build Images stage was skipped and no images were produced; deployment was also
-skipped (`DEPLOY_TARGET=none`). The backend and frontend gates for
-`nexa-pilot-ai` are wrapped independently, so a backend failure no longer
-prevents the frontend gate from running.
+`my-finance` mypy remains non-blocking and reports 66 existing errors.
 
-### Build #98 (after adding deploy targets)
-
-After wiring the new `DEPLOY_TARGET` choices, build #98 (`FORCE_BUILD=true`,
-`DEPLOY_TARGET=none`) re-ran all six apps and finished `UNSTABLE` in about
-6 minutes 38 seconds with the same gate failures listed above. `Build Images`
-and `Deploy` were skipped because the result was not `SUCCESS`. The new
-parameter choices and pipeline were applied by restarting Jenkins; the job now
-offers `none`, `ecom-bot`, `my-exam`, `my-finance`, `my-pa`, and
-`nexa-pilot-ai`.
-
-To get a green build, address these app-level issues:
-
-1. Provide a Postgres service for `ecom-bot` (or mock the readiness check) so
-   `test_ready_ok` and the integration tests can run.
-2. Run `ruff format src/app.py` in `my-finance`.
-3. Fix the `set-state-in-effect` ESLint error in `my-exam`.
-4. Fix the `src/lib/api.test.ts` body-reuse bug in `nexa-pilot-ai/frontend`.
-
-`my-finance` mypy is non-blocking and reports 66 existing errors.
+The first ecom-bot gate attempt used a per-build custom Docker network and
+failed intermittently at `pip install uv` with `No matching distribution found`.
+The gate now uses the default bridge and discovers the database IP with
+`docker inspect`; both build #103 and build #105 passed with that approach.
 
 ---
 

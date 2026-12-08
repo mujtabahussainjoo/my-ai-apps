@@ -15,11 +15,9 @@ pipeline {
   agent { label 'build-agent' }
 
   options {
-    timestamps()
     timeout(time: 75, unit: 'MINUTES')
     buildDiscarder(logRotator(numToKeepStr: '20'))
     disableConcurrentBuilds()
-    ansiColor('xterm')
   }
 
   environment {

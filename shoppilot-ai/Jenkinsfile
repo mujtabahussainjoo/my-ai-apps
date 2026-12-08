@@ -60,8 +60,9 @@ pipeline {
       when { expression { env.SKIP_BUILD != 'true' } }
       steps {
         dir("${APP_DIR}/backend") {
-          sh 'uv sync --frozen --all-extras'
-          sh 'uv run pytest tests -q --maxfail=1 -x'
+          sh 'uv python install 3.12'
+          sh 'uv sync --frozen --all-extras --python 3.12'
+          sh 'uv run --python 3.12 pytest tests -q --maxfail=1 -x'
         }
       }
     }

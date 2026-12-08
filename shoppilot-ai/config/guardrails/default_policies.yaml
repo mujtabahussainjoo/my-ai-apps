@@ -1,0 +1,33 @@
+# Default guardrail policies (tenant-configurable in the dashboard)
+version: 1
+input:
+  prompt_injection:
+    enabled: true
+    strategy: heuristics_and_patterns
+  jailbreak:
+    enabled: true
+  pii:
+    enabled: true
+    mask_in_context: true
+    entities: [email, phone, credit_card, ssn, address]
+  spam:
+    enabled: true
+  max_input_chars: 4000
+context:
+  max_context_tokens: 6000
+  untrusted_document_validation: true
+  tenant_isolation: strict
+output:
+  pii_leakage:
+    enabled: true
+  secret_detection:
+    enabled: true
+  hallucination_check:
+    enabled: true
+  unsafe_content:
+    enabled: true
+tools:
+  require_schema_validation: true
+  require_ownership_validation: true
+  execution_timeout_seconds: 10
+  audit_all: true

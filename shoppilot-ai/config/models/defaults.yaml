@@ -1,0 +1,21 @@
+# Model purpose defaults (resolvable by tenant overrides via dashboard)
+version: 1
+purposes:
+  conversation:
+    provider: ${DEFAULT_LLM_PROVIDER}
+    model: ${DEFAULT_LLM_MODEL}
+    temperature: 0.3
+    max_output_tokens: 1024
+  intent_classification:
+    temperature: 0.0
+    max_output_tokens: 64
+  embedding:
+    model: ${EMBEDDING_MODEL}
+  reranking: {}
+  evaluation: {}
+  summarization:
+    temperature: 0.2
+    max_output_tokens: 512
+  suggestions:
+    temperature: 0.3
+    max_output_tokens: 200

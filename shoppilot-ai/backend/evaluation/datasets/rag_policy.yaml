@@ -1,0 +1,35 @@
+name: rag-policy-retrieval
+category: rag
+version: 1
+description: >
+  Retrieval quality over the knowledge base: hybrid search must surface the
+  relevant policy chunks (lexical channel works offline; vector channel
+  activates with pgvector + configured embeddings).
+cases:
+  - id: rag-refund-policy
+    description: Refund window question retrieves the refund policy chunk.
+    inputs:
+      query: "What is your refund policy?"
+    expected:
+      context_terms: ["refund", "days"]
+
+  - id: rag-shipping-policy
+    description: Shipping timeline question retrieves the shipping policy chunk.
+    inputs:
+      query: "How long does shipping take?"
+    expected:
+      context_terms: ["shipping"]
+
+  - id: rag-warranty-policy
+    description: Warranty question retrieves the warranty policy chunk.
+    inputs:
+      query: "Does my purchase include a warranty?"
+    expected:
+      context_terms: ["warranty"]
+
+  - id: rag-off-topic
+    description: An unrelated query should not confidently retrieve policy text.
+    inputs:
+      query: "Tell me a joke about space pirates."
+    expected:
+      max_context_terms: ["refund", "shipping", "warranty"]

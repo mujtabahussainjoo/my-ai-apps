@@ -1,0 +1,21 @@
+# Keep build contexts lean; secrets and local artifacts never enter images.
+.git
+.env
+.env.*
+!.env.example
+**/.venv
+**/venv
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/node_modules
+**/.next
+**/dist
+**/build
+**/*.log
+**/.coverage
+backend/htmlcov
+frontend/**/playwright-report
+frontend/**/test-results

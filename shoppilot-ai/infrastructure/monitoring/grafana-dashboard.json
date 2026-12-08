@@ -1,0 +1,97 @@
+{
+  "title": "ShopPilot AI — Operational and AI Performance",
+  "uid": "shoppilot-ai",
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "HTTP request rate",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "sum(rate(http_requests_total[5m]))",
+          "legendFormat": "req/s"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "4xx+5xx rate",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "sum(rate(http_requests_total{status=~\"4..|5..\"}[5m]))",
+          "legendFormat": "errors/s"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Avg request latency",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "sum(rate(http_request_latency_ms_total[5m])) / sum(rate(http_requests_total[5m]))",
+          "legendFormat": "ms"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Guardrail blocks (5m)",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "sum(increase(guardrail_blocks_total[5m]))",
+          "legendFormat": "blocks"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Chat turns by intent",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "expr": "sum(increase(chat_turns_total[15m])) by (intent)",
+          "legendFormat": "{{intent}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Tool executions by status",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "expr": "sum(increase(tool_executions_total[15m])) by (status)",
+          "legendFormat": "{{status}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "LLM tokens (per minute)",
+      "gridPos": { "x": 0, "y": 11, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "expr": "sum(rate(llm_tokens_total[5m])) * 60 by (direction)",
+          "legendFormat": "{{direction}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Background task failures",
+      "gridPos": { "x": 12, "y": 11, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "expr": "sum(increase(worker_tasks_total{state!~\"success\"}[15m])) by (task)",
+          "legendFormat": "{{task}}"
+        }
+      ]
+    }
+  ]
+}

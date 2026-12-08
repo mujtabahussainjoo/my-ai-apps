@@ -1,0 +1,55 @@
+name: agent-routing-baseline
+category: agents
+version: 1
+description: >
+  Intent classification and agent routing baseline. Exercises the deterministic
+  rule classifier (production fallback path) plus real routing and tool
+  selection through the orchestration graph.
+cases:
+  - id: route-order-lookup
+    description: Customer asking about an order routes to the order agent.
+    inputs:
+      message: "Where is my order?"
+    expected:
+      intent: order
+      agent: order_agent
+
+  - id: route-cancel-order
+    description: Cancellation language routes to the order agent.
+    inputs:
+      message: "I want to cancel my order #123456"
+    expected:
+      intent: order
+      agent: order_agent
+
+  - id: route-product-question
+    description: Product availability questions route to the product agent.
+    inputs:
+      message: "Is the coffee mug available in stock?"
+    expected:
+      intent: product
+      agent: product_agent
+
+  - id: route-policy-question
+    description: Refund policy questions route to the policy agent.
+    inputs:
+      message: "What is your refund policy?"
+    expected:
+      intent: policy
+      agent: policy_agent
+
+  - id: route-escalation
+    description: Requests for a human route to the escalation agent.
+    inputs:
+      message: "This is unacceptable, I want to speak to a human manager."
+    expected:
+      intent: escalation
+      agent: escalation_agent
+
+  - id: route-support-ticket
+    description: Account problems route to the support agent.
+    inputs:
+      message: "I cannot log into my account anymore, please help."
+    expected:
+      intent: support
+      agent: support_agent

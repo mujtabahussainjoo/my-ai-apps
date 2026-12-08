@@ -1,0 +1,63 @@
+# =============================================================================
+# ShopPilot AI — Production Compose overrides
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# Differences from development:
+#   - no source-code bind mounts, no reload
+#   - required secrets (APP_SECRET_KEY, JWT_SECRET_KEY)
+#   - production environment, hardened logging/limits
+# =============================================================================
+
+services:
+  postgres:
+    ports: []  # not exposed on the host in production
+
+  redis:
+    ports: []
+
+  backend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/backend.Dockerfile
+      target: runtime
+    environment:
+      APP_ENV: production
+      APP_BASE_URL: ${APP_BASE_URL:?APP_BASE_URL is required in production}
+      APP_SECRET_KEY: ${APP_SECRET_KEY:?APP_SECRET_KEY is required in production}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required in production}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-shoppilot}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-shoppilot}
+      REDIS_URL: redis://redis:6379/0
+      LOG_LEVEL: ${LOG_LEVEL:-WARNING}
+      LOG_JSON_FORMAT: "true"
+      RATE_LIMIT_BACKEND: redis
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is required in production}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+    ports: []  # reachable only via nginx
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
+
+  worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/worker.Dockerfile
+    volumes: []
+
+  frontend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/frontend.Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${APP_BASE_URL:?APP_BASE_URL is required in production}
+    environment:
+      NODE_ENV: production
+
+  nginx:
+    ports:
+      - "80:80"
+      # TLS termination is expected at an external load balancer; enable 443
+      # by mounting certificates into infrastructure/nginx and uncommenting:
+      # - "443:443"

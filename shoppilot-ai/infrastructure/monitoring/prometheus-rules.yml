@@ -1,0 +1,51 @@
+# Prometheus alert rules — ShopPilot AI operational + AI-performance alerts.
+# Load via rule_files in prometheus.yml.
+groups:
+  - name: shoppilot-operational
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+            / sum(rate(http_requests_total[5m])) > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "5xx rate above 5% for 5 minutes"
+
+      - alert: HighLatency
+        expr: |
+          sum(rate(http_request_latency_ms_total[5m]))
+            / sum(rate(http_requests_total[5m])) > 2000
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Average request latency above 2s"
+
+  - name: shoppilot-ai
+    rules:
+      - alert: GuardrailBlockSpike
+        expr: increase(guardrail_blocks_total[10m]) > 20
+        labels: {severity: warning}
+        annotations:
+          summary: "Unusual guardrail block spike (possible abuse or policy drift)"
+
+      - alert: ToolFailureSpike
+        expr: |
+          sum(increase(tool_executions_total{status="failed"}[15m]))
+            / sum(increase(tool_executions_total[15m])) > 0.2
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "More than 20% of tool executions failing"
+
+      - alert: WorkerTaskFailures
+        expr: increase(worker_tasks_total{state!="SUCCESS"}[15m]) > 5
+        labels: {severity: warning}
+        annotations:
+          summary: "Background tasks failing (queue backlog or broken integration)"
+
+      - alert: EvaluationRunFailed
+        expr: increase(evaluation_runs_total{status="failed"}[1h]) > 0
+        labels: {severity: info}
+        annotations:
+          summary: "An evaluation run failed — check the Evaluations page"

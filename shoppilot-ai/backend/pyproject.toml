@@ -1,0 +1,101 @@
+[project]
+name = "shoppilot-backend"
+version = "0.1.0"
+description = "ShopPilot AI - Enterprise AI E-Commerce Assistant Platform (FastAPI backend)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi==0.115.6",
+    "uvicorn[standard]==0.34.0",
+    "pydantic==2.10.4",
+    "pydantic-settings==2.7.1",
+    "sqlalchemy[asyncio]==2.0.36",
+    "asyncpg==0.30.0",
+    "alembic==1.14.0",
+    "redis==6.1.0",
+    "bcrypt==4.2.1",
+    "pyjwt==2.10.1",
+    "cryptography==44.0.0",
+    "httpx==0.27.2",
+    "python-multipart==0.0.20",
+    "email-validator==2.2.0",
+    "pypdf==5.1.0",
+    "python-docx==1.1.2",
+    "pgvector==0.3.6",
+    "structlog==24.4.0",
+]
+
+[project.optional-dependencies]
+# Heavy AI/DB extensions installed in the Docker image; kept optional so the
+# unit-test suite runs anywhere without a pgvector/ML toolchain.
+ai = [
+    "pgvector==0.3.6",
+    "langgraph==0.2.60",
+    "langchain-core==0.3.28",
+    "openai==1.59.6",
+    "anthropic==0.42.0",
+    "google-genai==1.2.0",
+    "ollama==0.4.6",
+    "strawberry-graphql>=0.262.0",
+    "cryptography==44.0.0",
+    "celery==5.4.0",
+    "sentry-sdk[fastapi]==2.19.2",
+    "opentelemetry-sdk==1.29.0",
+    "opentelemetry-instrumentation-fastapi==0.50b0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==8.3.4",
+    "pytest-asyncio==0.25.2",
+    "pytest-cov==6.0.0",
+    "ruff==0.8.6",
+    "mypy==1.14.1",
+    "aiosqlite==0.20.0",
+    "respx==0.22.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "N", "UP", "B", "C4", "T20", "SIM", "ASYNC",
+]
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+"scripts/**" = ["T201"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+show_error_codes = true
+untyped_calls_exclude = ["kombu"]
+plugins = []
+exclude = ["database/migrations/"]
+
+[[tool.mypy.overrides]]
+module = ["alembic", "alembic.*", "celery", "celery.*", "google", "google.*", "yaml", "yaml.*"]
+ignore_missing_imports = true
+
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "integration: tests requiring external services (docker)",
+]
+
+[tool.coverage.run]
+source = ["app"]

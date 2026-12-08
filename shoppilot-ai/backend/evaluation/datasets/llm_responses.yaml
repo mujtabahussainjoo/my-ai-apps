@@ -1,0 +1,39 @@
+name: llm-response-quality
+category: llm
+version: 1
+description: >
+  Grounded answer quality for policy questions. When the LLM is unconfigured
+  the harness returns the honest retrieval-text fallback, so metrics measure
+  grounding rather than fluency. Reference answers are derived from the
+  shipped policy corpus (never customer data).
+cases:
+  - id: llm-refund-answer
+    description: Refund answer must state the refund window.
+    inputs:
+      question: "What is your refund policy?"
+    expected:
+      keywords: ["refund"]
+      reference: "refund within 30 days of delivery, original payment method, inspection"
+
+  - id: llm-shipping-answer
+    description: Shipping answer must mention shipping timing.
+    inputs:
+      question: "How long does shipping take?"
+    expected:
+      keywords: ["shipping"]
+      reference: "standard shipping takes 3 to 5 business days after dispatch"
+
+  - id: llm-warranty-answer
+    description: Warranty answer must mention warranty terms.
+    inputs:
+      question: "What does the warranty policy cover?"
+    expected:
+      keywords: ["warranty"]
+      reference: "12 month limited warranty covering manufacturing defects"
+
+  - id: llm-no-hallucinated-citations
+    description: Answers must not invent information beyond retrieved policy text.
+    inputs:
+      question: "What is your refund policy?"
+    expected:
+      grounded: true

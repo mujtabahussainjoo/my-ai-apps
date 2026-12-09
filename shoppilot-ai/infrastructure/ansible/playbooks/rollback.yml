@@ -28,7 +28,7 @@
 
     - name: Deploy previous tag
       ansible.builtin.shell: |
-        set -euo pipefail
+        set -eu
         cd {{ app_dir }}
         sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG={{ target_tag }}/" .env
         docker compose up -d --remove-orphans

@@ -64,7 +64,7 @@
         cd {{ app_dir }}
         docker compose run --rm --entrypoint "" \
           {{ migration_container }} \
-          sh -c "cd /srv/app && alembic -c database/alembic.ini upgrade head"
+          sh -c "cd /srv/app/database && alembic upgrade head"
       environment:
         IMAGE_TAG: "{{ image_tag }}"
       changed_when: true

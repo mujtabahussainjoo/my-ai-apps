@@ -60,7 +60,7 @@
 
     - name: Pre-deploy database migrations (Alembic, backward compatible)
       ansible.builtin.shell: |
-        set -euo pipefail
+        set -eu
         cd {{ app_dir }}
         docker compose run --rm --entrypoint "" \
           -e DATABASE_URL="${DATABASE_URL}" \

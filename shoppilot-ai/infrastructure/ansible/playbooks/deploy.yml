@@ -47,7 +47,7 @@
         open("{{ app_dir }}/.env", "w").write("\n".join(lines) + "\n")
         os.chmod("{{ app_dir }}/.env", 0o600)
         print("env_written")
-        PYEOF2
+        PYEOF
       changed_when: true
 
     - name: Authenticate to ECR (instance IAM role)

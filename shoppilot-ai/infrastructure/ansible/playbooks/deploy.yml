@@ -30,24 +30,28 @@
         msg: "Tag {{ image_tag }} is already deployed (current: {{ rollback_tag }})"
       when: rollback_tag == image_tag
 
-    - name: Regenerate .env from SSM Parameter Store (secrets never on disk in repo)
-      ansible.builtin.shell: |
-        set -euo pipefail
-        cd {{ app_dir }}
-        python3 - <<'PYEOF'
-        import json, subprocess, os
-        raw = subprocess.check_output([
-            "aws", "ssm", "get-parameter", "--name", "{{ ssm_param }}",
-            "--with-decryption", "--query", "Parameter.Value",
-            "--output", "text", "--region", "{{ region }}"]).decode().strip()
-        cfg = json.loads(raw)
-        lines = [f"{k}={v}" for k, v in cfg.items()]
-        lines.append("REGISTRY={{ registry }}")
-        lines.append("IMAGE_TAG={{ image_tag }}")
-        open("{{ app_dir }}/.env", "w").write("\n".join(lines) + "\n")
-        os.chmod("{{ app_dir }}/.env", 0o600)
-        print("env_written")
-        PYEOF
+    - name: Install env generator (no heredoc — survives SSM)
+      ansible.builtin.copy:
+        content: |
+          import json, subprocess, os
+          raw = subprocess.check_output([
+              "aws", "ssm", "get-parameter", "--name", "{{ ssm_param }}",
+              "--with-decryption", "--query", "Parameter.Value",
+              "--output", "text", "--region", "{{ region }}"]).decode().strip()
+          cfg = json.loads(raw)
+          lines = [f"{k}={v}" for k, v in cfg.items()]
+          lines.append("REGISTRY={{ registry }}")
+          lines.append("IMAGE_TAG=" + os.environ["IMAGE_TAG"])
+          open("{{ app_dir }}/.env", "w").write("\n".join(lines) + "\n")
+          os.chmod("{{ app_dir }}/.env", 0o600)
+          print("env_written")
+        dest: /usr/local/bin/envgen.py
+        mode: "0755"
+
+    - name: Regenerate .env from SSM Parameter Store (secrets never in the repo)
+      ansible.builtin.command: python3 /usr/local/bin/envgen.py
+      environment:
+        IMAGE_TAG: "{{ image_tag }}"
       changed_when: true
 
     - name: Authenticate to ECR (instance IAM role)

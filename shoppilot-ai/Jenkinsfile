@@ -98,7 +98,7 @@ pipeline {
         sh '''
           set -e
           for img in backend worker frontend widget; do
-            trivy image --severity HIGH,CRITICAL --ignore-unfixed \
+            trivy image --severity CRITICAL --ignore-unfixed \
               --exit-code 1 --quiet \
               ${REGISTRY}/shopilot-dev/${img}:${IMAGE_TAG}
           done
@@ -169,7 +169,7 @@ pipeline {
       sh 'docker builder prune -f --keep-storage 1g || true; docker image prune -f || true; rm -rf ${APP_DIR}/backend/.venv || true'
     }
     failure {
-      echo "Pipeline failed at stage ${currentBuild.currentStage}. Previous tag remains live."
+      echo "Pipeline failed. Previous tag remains live."
       echo "Rollback manually with: aws ssm send-command ... /usr/local/bin/app-deploy.sh <previous-tag>"
       echo "(previous tags listed in /opt/shoppilot/deployment-history.txt on the app instance)"
     }

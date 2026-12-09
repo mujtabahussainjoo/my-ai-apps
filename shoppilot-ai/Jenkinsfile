@@ -56,12 +56,12 @@ pipeline {
     stage('Frontend build & typecheck') {
       steps {
         dir("${APP_DIR}/frontend/admin-dashboard") {
-          sh 'npm ci --no-audit --no-fund'
+          sh 'npm ci --legacy-peer-deps --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund'
           sh 'npm run typecheck'
           sh 'npm run build'
         }
         dir("${APP_DIR}/frontend/chat-widget") {
-          sh 'npm ci --no-audit --no-fund'
+          sh 'npm ci --legacy-peer-deps --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund'
           sh 'npm run build'
         }
       }

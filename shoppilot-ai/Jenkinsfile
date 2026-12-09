@@ -120,7 +120,7 @@ pipeline {
 
     stage('Deploy to app EC2 (Ansible over SSM)') {
       steps {
-        dir('${APP_DIR}/infrastructure/ansible') {
+        dir('shoppilot-ai/infrastructure/ansible') {
           sh '''
             set -e
             ansible-playbook playbooks/deploy.yml \

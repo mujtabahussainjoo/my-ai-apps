@@ -9,6 +9,7 @@ COPY frontend/chat-widget ./
 RUN npm run build
 
 FROM nginx:1.27-alpine AS runtime
+RUN apk update && apk upgrade --no-cache
 COPY --from=builder /srv/app/dist /usr/share/nginx/html
 COPY --from=builder /srv/app/index.html /usr/share/nginx/html/index.html
 RUN printf 'server {\n\

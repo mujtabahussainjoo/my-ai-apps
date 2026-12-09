@@ -6,7 +6,7 @@
 #       (migrations must therefore be backward compatible for one release).
 - name: ShopPilot rolling deploy (single-node compose)
   hosts: app
-  become: false
+  become: true
   vars:
     app_dir: /opt/shoppilot
     region: ap-south-1

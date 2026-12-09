@@ -5,7 +5,7 @@
 # deployment-history.txt (i.e., the release before the current one).
 - name: ShopPilot rollback
   hosts: app
-  become: false
+  become: true
   vars:
     app_dir: /opt/shoppilot
     health_url: http://localhost/api/health

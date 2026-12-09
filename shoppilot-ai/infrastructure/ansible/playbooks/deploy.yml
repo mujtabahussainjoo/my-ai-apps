@@ -1,0 +1,124 @@
+---
+# ShopPilot deploy — idempotent, rollback-safe
+# Usage: ansible-playbook playbooks/deploy.yml -e image_tag=<sha-build>
+# Flow: previous tag stays live until the new stack passes health checks.
+#       DB migrations run against the LIVE database BEFORE the switch
+#       (migrations must therefore be backward compatible for one release).
+- name: ShopPilot rolling deploy (single-node compose)
+  hosts: app
+  become: false
+  vars:
+    app_dir: /opt/shoppilot
+    region: ap-south-1
+    registry: 626777122595.dkr.ecr.ap-south-1.amazonaws.com
+    ssm_param: /shoppilot/dev/app-config
+    compose_project: shoppilot
+    health_url: http://localhost/api/health
+    migration_container: backend
+
+  tasks:
+    - name: Determine currently deployed tag (rollback target)
+      ansible.builtin.shell: tail -1 {{ app_dir }}/deployment-history.txt 2>/dev/null || echo none
+      register: current_tag
+
+    - name: Record rollback target
+      ansible.builtin.set_fact:
+        rollback_tag: "{{ current_tag.stdout | trim }}"
+
+    - name: Fail early if deploying the same tag (no-op)
+      ansible.builtin.fail:
+        msg: "Tag {{ image_tag }} is already deployed (current: {{ rollback_tag }})"
+      when: rollback_tag == image_tag
+
+    - name: Regenerate .env from SSM Parameter Store (secrets never on disk in repo)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cd {{ app_dir }}
+        python3 - <<'PYEOF'
+        import json, subprocess, os
+        raw = subprocess.check_output([
+            "aws", "ssm", "get-parameter", "--name", "{{ ssm_param }}",
+            "--with-decryption", "--query", "Parameter.Value",
+            "--output", "text", "--region", "{{ region }}"]).decode().strip()
+        cfg = json.loads(raw)
+        lines = [f"{k}={v}" for k, v in cfg.items()]
+        lines.append("REGISTRY={{ registry }}")
+        lines.append("IMAGE_TAG={{ image_tag }}")
+        open("{{ app_dir }}/.env", "w").write("\n".join(lines) + "\n")
+        os.chmod("{{ app_dir }}/.env", 0o600)
+        print("env_written")
+        PYEOF2
+      changed_when: true
+
+    - name: Authenticate to ECR (instance IAM role)
+      ansible.builtin.shell: /usr/local/bin/ecr-login.sh
+      changed_when: true
+
+    - name: Pre-deploy database migrations (Alembic, backward compatible)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cd {{ app_dir }}
+        docker compose run --rm --entrypoint "" \
+          -e DATABASE_URL="${DATABASE_URL}" \
+          {{ migration_container }} \
+          sh -c "cd /srv/app && alembic -c database/alembic.ini upgrade head"
+      environment:
+        IMAGE_TAG: "{{ image_tag }}"
+      changed_when: true
+
+    - name: Pull new images
+      ansible.builtin.shell: docker compose pull --quiet
+      args:
+        chdir: "{{ app_dir }}"
+      environment:
+        IMAGE_TAG: "{{ image_tag }}"
+      changed_when: true
+
+    - block:
+        - name: Switch containers to the new tag
+          ansible.builtin.shell: docker compose up -d --remove-orphans
+          args:
+            chdir: "{{ app_dir }}"
+          environment:
+            IMAGE_TAG: "{{ image_tag }}"
+          changed_when: true
+
+        - name: Health check (up to 90s)
+          ansible.builtin.shell: |
+            for i in $(seq 1 30); do
+              CODE=$(curl -fs -o /dev/null -w '%{http_code}' --max-time 5 {{ health_url }} || echo 000)
+              echo "health attempt $i: $CODE"
+              [ "$CODE" = "200" ] && exit 0
+              sleep 3
+            done
+            exit 1
+          register: health
+          changed_when: false
+
+      rescue:
+        - name: ROLLBACK — previous tag was healthy, restoring it
+          ansible.builtin.shell: |
+            set -euo pipefail
+            cd {{ app_dir }}
+            sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG={{ rollback_tag }}/" .env
+            docker compose up -d --remove-orphans
+            sleep 8
+            CODE=$(curl -fs -o /dev/null -w '%{http_code}' --max-time 10 {{ health_url }} || echo 000)
+            echo "rollback health=$CODE tag={{ rollback_tag }}"
+            [ "$CODE" = "200" ] || { echo "ROLLBACK_ALSO_FAILED — manual intervention required"; exit 2; }
+            echo "ROLLBACK_OK"
+          environment:
+            IMAGE_TAG: "{{ rollback_tag }}"
+          changed_when: true
+
+        - name: Report failed deploy
+          ansible.builtin.fail:
+            msg: "Deploy of {{ image_tag }} failed and rolled back to {{ rollback_tag }}"
+
+    - name: Record deployment history
+      ansible.builtin.shell: echo "{{ image_tag }}" >> {{ app_dir }}/deployment-history.txt
+      changed_when: true
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg: "DEPLOY_OK {{ image_tag }} (previous: {{ rollback_tag }})"

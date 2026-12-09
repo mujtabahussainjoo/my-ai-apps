@@ -118,32 +118,16 @@ pipeline {
       }
     }
 
-    stage('Deploy to app EC2 (SSM)') {
+    stage('Deploy to app EC2 (Ansible over SSM)') {
       steps {
-        sh '''
-          set -e
-          CMD_ID=$(aws ssm send-command \
-            --region ${AWS_REGION} \
-            --instance-ids ${APP_INSTANCE_ID} \
-            --document-name AWS-RunShellScript \
-            --comment "deploy ${IMAGE_TAG}" \
-            --timeout-seconds 900 \
-            --parameters commands="[/usr/local/bin/app-deploy.sh ${IMAGE_TAG}]" \
-            --query Command.CommandId --output text)
-          for i in $(seq 1 90); do
-            STATUS=$(aws ssm get-command-invocation --region ${AWS_REGION} \
-              --command-id $CMD_ID --instance-id ${APP_INSTANCE_ID} \
-              --query Status --output text)
-            echo "deploy status: $STATUS"
-            case "$STATUS" in
-              Success) break ;;
-              Failed|Cancelled|TimedOut) aws ssm get-command-invocation --region ${AWS_REGION} \
-                  --command-id $CMD_ID --instance-id ${APP_INSTANCE_ID} \
-                  --query StandardErrorContent --output text; exit 1 ;;
-            esac
-            sleep 10
-          done
-        '''
+        dir('${APP_DIR}/infrastructure/ansible') {
+          sh '''
+            set -e
+            ansible-playbook playbooks/deploy.yml \
+              -i inventory/dev.yml \
+              -e image_tag=${IMAGE_TAG}
+          '''
+        }
       }
     }
 
@@ -170,8 +154,7 @@ pipeline {
     }
     failure {
       echo "Pipeline failed. Previous tag remains live."
-      echo "Rollback manually with: aws ssm send-command ... /usr/local/bin/app-deploy.sh <previous-tag>"
-      echo "(previous tags listed in /opt/shoppilot/deployment-history.txt on the app instance)"
+      echo "Rollback: run the shoppilot-rollback Jenkins job (or ansible-playbook playbooks/rollback.yml)"
     }
   }
 }

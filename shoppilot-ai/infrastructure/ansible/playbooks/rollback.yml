@@ -1,0 +1,49 @@
+---
+# ShopPilot rollback — redeploy a known-good tag
+# Usage: ansible-playbook playbooks/rollback.yml [-e image_tag=<tag>]
+# Without image_tag: rolls back to the SECOND-TO-LAST entry in
+# deployment-history.txt (i.e., the release before the current one).
+- name: ShopPilot rollback
+  hosts: app
+  become: false
+  vars:
+    app_dir: /opt/shoppilot
+    health_url: http://localhost/api/health
+
+  tasks:
+    - name: Read deployment history
+      ansible.builtin.shell: tail -2 {{ app_dir }}/deployment-history.txt
+      register: history
+      changed_when: false
+
+    - name: Resolve target tag
+      ansible.builtin.set_fact:
+        target_tag: "{{ image_tag | default((history.stdout_lines | first) | trim) }}"
+        current_tag: "{{ (history.stdout_lines | last) | trim }}"
+
+    - name: Nothing to roll back to?
+      ansible.builtin.fail:
+        msg: "No previous tag available (history: {{ history.stdout_lines }})"
+      when: target_tag == current_tag
+
+    - name: Deploy previous tag
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cd {{ app_dir }}
+        sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG={{ target_tag }}/" .env
+        docker compose up -d --remove-orphans
+        sleep 8
+        CODE=$(curl -fs -o /dev/null -w '%{http_code}' --max-time 10 {{ health_url }} || echo 000)
+        echo "rollback health=$CODE tag={{ target_tag }}"
+        [ "$CODE" = "200" ] || exit 2
+      environment:
+        IMAGE_TAG: "{{ target_tag }}"
+      changed_when: true
+
+    - name: Record rollback in history
+      ansible.builtin.shell: echo "{{ target_tag }} (rollback)" >> {{ app_dir }}/deployment-history.txt
+      changed_when: true
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg: "ROLLBACK_OK {{ current_tag }} -> {{ target_tag }}"

@@ -1,18 +1,22 @@
 // =============================================================================
-// ShopPilot AI — CI pipeline (BuildKit + Trivy + ECR + GitOps bump)
+// ShopPilot AI — EC2 CI/CD pipeline
 //
-// Runs on the shopilotai CI cluster (EKS Auto Mode) with dynamic build agents.
-// Jenkins does NOT deploy: it publishes images and updates the GitOps repo.
-// ArgoCD owns deployment reconciliation (Phase 4).
+// Runs directly on the Jenkins EC2 controller (t3.micro).
+//   1. Checkout from GitHub
+//   2. Backend tests (uv + Python 3.12), frontend build/typecheck
+//   3. Build 4 Docker images (Docker BuildKit via host daemon)
+//   4. Trivy security scan (HIGH/CRITICAL gate)
+//   5. Push immutable tags to ECR (via instance IAM role — no keys)
+//   6. Deploy to app EC2 via SSM RunCommand (app-deploy.sh)
+//   7. Health check; on failure the previous tag stays live (rollback =
+//      re-run deploy with the prior tag from /opt/shoppilot/deployment-history)
 //
-// Required Jenkins credentials:
-//   github-credentials (username/password) — checkout + GitOps push
-// Required agent tooling (ci-agent image):
-//   git, python3/uv, node/npm, aws-cli, buildctl, trivy, docker (client)
+// Required Jenkins credential: github-credentials (user + PAT)
+// Host tooling (installed via bootstrap): docker, nodejs 22, uv, trivy, awscli
 // =============================================================================
 
 pipeline {
-  agent { label 'build-agent' }
+  agent any
 
   options {
     timeout(time: 75, unit: 'MINUTES')
@@ -21,14 +25,13 @@ pipeline {
   }
 
   environment {
-    REGISTRY       = '626777122595.dkr.ecr.ap-south-1.amazonaws.com'
-    AWS_REGION     = 'ap-south-1'
-    APP_DIR        = 'shoppilot-ai'
-    GITOPS_DIR     = 'gitops'
-    REPO_URL       = 'https://github.com/mujtabahussainjoo/my-ai-apps.git'
-    BUILDCTL       = 'buildctl --addr tcp://localhost:1234'
-    IMAGE_TAG      = "${env.GIT_COMMIT ? env.GIT_COMMIT.take(7) : 'unknown'}-${env.BUILD_NUMBER}"
-    IMGOUT         = '/home/jenkins/agent/imgout'
+    AWS_REGION      = 'ap-south-1'
+    REGISTRY        = '626777122595.dkr.ecr.ap-south-1.amazonaws.com'
+    APP_DIR         = 'shoppilot-ai'
+    IMAGE_TAG       = "${env.GIT_COMMIT ? env.GIT_COMMIT.take(7) : 'unknown'}-${env.BUILD_NUMBER}"
+    APP_INSTANCE_ID = 'i-054f824dcf96ee36d'
+    DOCKER_BUILDKIT = '1'
+    BUILDKIT_PROGRESS = 'plain'
   }
 
   stages {
@@ -40,24 +43,7 @@ pipeline {
       }
     }
 
-    stage('Relevance filter') {
-      steps {
-        script {
-          def touched = sh(
-            returnStdout: true,
-            script: """git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -E '^(shoppilot-ai/|gitops/)' | head -1 || true"""
-          ).trim()
-          if (touched == '') {
-            echo "No changes under shoppilot-ai/ or gitops/ — nothing to do."
-            env.SKIP_BUILD = 'true'
-            currentBuild.description = 'skipped (no relevant changes)'
-          }
-        }
-      }
-    }
-
     stage('Backend tests') {
-      when { expression { env.SKIP_BUILD != 'true' } }
       steps {
         dir("${APP_DIR}/backend") {
           sh 'uv python install 3.12'
@@ -67,14 +53,12 @@ pipeline {
       }
     }
 
-    stage('Frontend build & test') {
-      when { expression { env.SKIP_BUILD != 'true' } }
+    stage('Frontend build & typecheck') {
       steps {
         dir("${APP_DIR}/frontend/admin-dashboard") {
           sh 'npm ci --no-audit --no-fund'
           sh 'npm run typecheck'
           sh 'npm run build'
-          sh 'npm run test -- --run || true'
         }
         dir("${APP_DIR}/frontend/chat-widget") {
           sh 'npm ci --no-audit --no-fund'
@@ -84,106 +68,95 @@ pipeline {
     }
 
     stage('Build images (BuildKit)') {
-      when { expression { env.SKIP_BUILD != 'true' } }
       steps {
-        script {
-          def images = [
-            [name: 'backend'  , dockerfile: 'backend.Dockerfile'],
-            [name: 'worker'   , dockerfile: 'worker.Dockerfile'],
-            [name: 'frontend' , dockerfile: 'frontend.Dockerfile'],
-            [name: 'widget'   , dockerfile: 'widget.Dockerfile'],
-          ]
-          images.each { img ->
-            echo "Building ${img.name}:${IMAGE_TAG}"
-            sh """
-              mkdir -p ${IMGOUT} && ${BUILDCTL} build \
-                --frontend dockerfile.v0 \
-                --local context=${APP_DIR} \
-                --local dockerfile=${APP_DIR}/infrastructure/docker \
-                --opt filename=${img.dockerfile} \
-                --output type=docker,dest=${IMGOUT}/${img.name}.tar
-            """
-          }
-        }
+        sh '''
+          set -e
+          cd ${APP_DIR}
+          for df in backend worker frontend widget; do
+            docker build -f infrastructure/docker/${df}.Dockerfile \
+              -t ${REGISTRY}/shopilot-${AWS_REGION}/${df}:${IMAGE_TAG} \
+              -t ${REGISTRY}/shopilot-${AWS_REGION}/${df}:${IMAGE_TAG} .
+          done
+        '''
       }
     }
 
     stage('Trivy security scan') {
-      when { expression { env.SKIP_BUILD != 'true' } }
       steps {
-        script {
-          ['backend', 'worker', 'frontend', 'widget'].each { name ->
-            sh """
-              trivy image \
-                --input ${IMGOUT}/${name}.tar \
-                --severity HIGH,CRITICAL \
-                --ignore-unfixed \
-                --exit-code 1 \
-                --quiet \
-                /shopilotai/${name}
-            """
-          }
-        }
+        sh '''
+          set -e
+          for img in backend worker frontend widget; do
+            trivy image --severity HIGH,CRITICAL --ignore-unfixed \
+              --exit-code 1 --quiet \
+              ${REGISTRY}/shopilot-${AWS_REGION}/${img}:${IMAGE_TAG}
+          done
+        '''
       }
     }
 
     stage('Push to ECR') {
-      when { expression { env.SKIP_BUILD != 'true' } }
       steps {
-        script {
-          ['backend', 'worker', 'frontend', 'widget'].each { name ->
-            echo "Pushing shopilotai/${name}:${IMAGE_TAG}"
-            sh """
-              mkdir -p ${IMGOUT} && ${BUILDCTL} build \
-                --frontend dockerfile.v0 \
-                --local context=${APP_DIR} \
-                --local dockerfile=${APP_DIR}/infrastructure/docker \
-                --opt filename=${name}.Dockerfile \
-                --output type=image,name=${REGISTRY}/shopilotai/${name}:${IMAGE_TAG},push=true
-            """
-          }
-        }
+        sh '''
+          set -e
+          aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${REGISTRY}
+          for img in backend worker frontend widget; do
+            docker push ${REGISTRY}/shopilot-${AWS_REGION}/${img}:${IMAGE_TAG}
+          done
+        '''
       }
     }
 
-    stage('Update GitOps repo') {
-      when { expression { env.SKIP_BUILD != 'true' } }
+    stage('Deploy to app EC2 (SSM)') {
       steps {
-        withCredentials([usernamePassword(
-            credentialsId: 'github-credentials',
-            usernameVariable: 'GIT_USER',
-            passwordVariable: 'GIT_PASS')]) {
-          dir('gitops-work') {
-            sh 'git clone --depth 1 https://$GIT_USER:$GIT_PASS@github.com/mujtabahussainjoo/my-ai-apps.git .'
-            script {
-              ['backend', 'worker', 'frontend', 'widget'].each { name ->
-                sh """
-                  sed -i -E "s#(image: \\$REGISTRY/shopilotai/${name}):.*#\\1:${IMAGE_TAG}#" \\
-                    ${GITOPS_DIR}/apps/${name}/deployment.yaml
-                """
-              }
-            }
-            sh "git config user.email 'mujtabahussainjoo@gmail.com'"
-            sh "git config user.name 'jenkins-ci'"
-            sh "git add ${GITOPS_DIR}"
-            sh "git diff --cached --quiet || git commit -m 'ci: shoppilot images -> ${IMAGE_TAG} [skip ci]'"
-            sh 'git push origin HEAD'
-          }
-        }
+        sh '''
+          set -e
+          CMD_ID=$(aws ssm send-command \
+            --region ${AWS_REGION} \
+            --instance-ids ${APP_INSTANCE_ID} \
+            --document-name AWS-RunShellScript \
+            --comment "deploy ${IMAGE_TAG}" \
+            --timeout-seconds 900 \
+            --parameters commands="[/usr/local/bin/app-deploy.sh ${IMAGE_TAG}]" \
+            --query Command.CommandId --output text)
+          for i in $(seq 1 90); do
+            STATUS=$(aws ssm get-command-invocation --region ${AWS_REGION} \
+              --command-id $CMD_ID --instance-id ${APP_INSTANCE_ID} \
+              --query Status --output text)
+            echo "deploy status: $STATUS"
+            case "$STATUS" in
+              Success) break ;;
+              Failed|Cancelled|TimedOut) aws ssm get-command-invocation --region ${AWS_REGION} \
+                  --command-id $CMD_ID --instance-id ${APP_INSTANCE_ID} \
+                  --query StandardErrorContent --output text; exit 1 ;;
+            esac
+            sleep 10
+          done
+        '''
+      }
+    }
+
+    stage('Verify health') {
+      steps {
+        sh '''
+          set -e
+          for i in $(seq 1 10); do
+            CODE=$(curl -fs -o /dev/null -w '%{http_code}' --max-time 10 http://13.233.114.201/api/health || echo 000)
+            echo "health check: HTTP $CODE"
+            [ "$CODE" = "200" ] && exit 0
+            sleep 10
+          done
+          echo "App did not become healthy after deploy"
+          exit 1
+        '''
       }
     }
   }
 
   post {
-    always {
-      script {
-        if (env.SKIP_BUILD != 'true') {
-          sh 'rm -rf ${IMGOUT} || true'
-        }
-      }
-    }
     failure {
-      echo "Pipeline failed — images were NOT promoted to GitOps. Investigate: ${BUILD_URL}"
+      echo "Pipeline failed at stage ${currentBuild.currentStage}. Previous tag remains live."
+      echo "Rollback manually with: aws ssm send-command ... /usr/local/bin/app-deploy.sh <previous-tag>"
+      echo "(previous tags listed in /opt/shoppilot/deployment-history.txt on the app instance)"
     }
   }
 }

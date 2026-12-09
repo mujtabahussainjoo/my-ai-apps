@@ -74,8 +74,8 @@ pipeline {
           cd ${APP_DIR}
           for df in backend worker frontend widget; do
             docker build -f infrastructure/docker/${df}.Dockerfile \
-              -t ${REGISTRY}/shopilot-${AWS_REGION}/${df}:${IMAGE_TAG} \
-              -t ${REGISTRY}/shopilot-${AWS_REGION}/${df}:${IMAGE_TAG} .
+              -t ${REGISTRY}/shopilot-dev/${df}:${IMAGE_TAG} \
+              -t ${REGISTRY}/shopilot-dev/${df}:${IMAGE_TAG} .
           done
         '''
       }
@@ -88,7 +88,7 @@ pipeline {
           for img in backend worker frontend widget; do
             trivy image --severity HIGH,CRITICAL --ignore-unfixed \
               --exit-code 1 --quiet \
-              ${REGISTRY}/shopilot-${AWS_REGION}/${img}:${IMAGE_TAG}
+              ${REGISTRY}/shopilot-dev/${img}:${IMAGE_TAG}
           done
         '''
       }
@@ -100,7 +100,7 @@ pipeline {
           set -e
           aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${REGISTRY}
           for img in backend worker frontend widget; do
-            docker push ${REGISTRY}/shopilot-${AWS_REGION}/${img}:${IMAGE_TAG}
+            docker push ${REGISTRY}/shopilot-dev/${img}:${IMAGE_TAG}
           done
         '''
       }

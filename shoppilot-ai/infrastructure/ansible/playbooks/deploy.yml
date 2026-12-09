@@ -63,7 +63,6 @@
         set -eu
         cd {{ app_dir }}
         docker compose run --rm --entrypoint "" \
-          -e DATABASE_URL="${DATABASE_URL}" \
           {{ migration_container }} \
           sh -c "cd /srv/app && alembic -c database/alembic.ini upgrade head"
       environment:

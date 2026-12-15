@@ -11,3 +11,4 @@ node_modules/
 
 # Data
 data/
+autoapply-backup-*.json

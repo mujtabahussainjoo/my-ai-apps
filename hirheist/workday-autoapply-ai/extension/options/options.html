@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>AutoApply AI — Profile &amp; Resume</title>
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <main>
+    <header>
+      <h1>AutoApply <span>AI</span> — Profile &amp; Resume</h1>
+      <p>Your data never leaves this browser. It is learned from your resume and reused to fill job forms.</p>
+    </header>
+
+    <section class="card">
+      <h2>1. Resume</h2>
+      <p class="hint">Upload once — the extension reads it (PDF/DOCX/TXT), learns your details, and attaches this exact file when a form asks for a resume.</p>
+      <input type="file" id="resumeInput" accept=".pdf,.docx,.txt" />
+      <div id="resumeStatus" class="status"></div>
+      <details>
+        <summary>Resume text (editable — used to learn your details)</summary>
+        <textarea id="resumeText" placeholder="Paste or edit resume text here"></textarea>
+        <button id="learnFromText" class="secondary">🧠 Learn details from this text</button>
+      </details>
+    </section>
+
+    <section class="card">
+      <h2>2. Profile <span class="sub">(learned from resume — edit anything)</span></h2>
+      <div class="grid" id="profileGrid"></div>
+      <button id="saveProfile" class="primary">Save Profile</button>
+      <span id="saveMsg" class="status"></span>
+    </section>
+
+    <section class="card">
+      <h2>2b. Work Experience <span class="sub">(parsed from resume — edit anything)</span></h2>
+      <div id="experienceGrid"></div>
+      <button id="saveProfile2" class="primary">Save Experience</button>
+      <span id="saveMsg2" class="status"></span>
+    </section>
+
+    <section class="card">
+      <h2>3. Backup &amp; Restore</h2>
+      <p class="hint">Export everything (profile, resume file, learned mappings, settings) to a file — import it after reinstalling to get everything pre-filled.</p>
+      <button id="exportData" class="primary">⬇ Export my data</button>
+      <label class="importLabel">
+        <input type="file" id="importData" accept=".json" style="display:none" />
+        <button type="button" id="importBtn" class="secondary">⬆ Import from file</button>
+      </label>
+      <span id="backupMsg" class="status"></span>
+    </section>
+
+    <section class="card">
+      <h2>4. What the extension learned</h2>
+      <p class="hint">Field mappings learned from your corrections. Clear them anytime.</p>
+      <div id="learned"></div>
+      <button id="clearLearned" class="danger">Clear learned mappings</button>
+    </section>
+  </main>
+
+  <script src="../lib/pdf.min.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

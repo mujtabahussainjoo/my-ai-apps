@@ -1,0 +1,45 @@
+#autoapply-panel {
+  position: fixed;
+  bottom: 16px;
+  right: 16px;
+  z-index: 2147483647;
+  width: 300px;
+  background: #0f172a;
+  color: #e2e8f0;
+  border: 1px solid #475569;
+  border-radius: 12px;
+  padding: 12px;
+  font-family: system-ui, sans-serif;
+  font-size: 12px;
+  box-shadow: 0 10px 30px rgba(0,0,0,.5);
+  /* CRITICAL: the panel must never block clicks on the page (it sits over
+     the form's Next/Submit buttons). Click-through everywhere except the
+     panel's own controls. */
+  pointer-events: none;
+}
+#autoapply-panel .aa-btn,
+#autoapply-panel .aa-close {
+  pointer-events: auto;
+  cursor: pointer;
+}
+#autoapply-panel .aa-head {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  color: #818cf8;
+}
+#autoapply-panel .aa-close { color: #94a3b8; }
+#autoapply-panel .aa-row { margin-bottom: 6px; line-height: 1.5; }
+#autoapply-panel .aa-ok { color: #34d399; }
+#autoapply-panel .aa-warn { color: #fbbf24; }
+#autoapply-panel .aa-actions { display: flex; gap: 8px; margin-top: 8px; }
+#autoapply-panel .aa-btn {
+  flex: 1;
+  background: #6366f1;
+  color: white;
+  border: 0;
+  border-radius: 6px;
+  padding: 6px;
+  font-size: 12px;
+}
+#autoapply-panel .aa-btn:hover { background: #4f46e5; }

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <h1>AutoApply <span>AI</span></h1>
+    <label class="switch">
+      <input type="checkbox" id="enabled" />
+      <span class="slider"></span>
+    </label>
+  </header>
+
+  <div id="status" class="status">Checking…</div>
+
+  <button id="fillNow" class="primary">⚡ Fill This Page Now</button>
+
+  <div class="toggles">
+    <label><input type="checkbox" id="autoFillOnLoad" /> Auto-fill when a form loads</label>
+    <label><input type="checkbox" id="autoAdvance" /> Auto-advance (Next/Continue)</label>
+    <label><input type="checkbox" id="autoSubmit" /> Auto-submit final application</label>
+  </div>
+
+  <div id="report" class="report hidden"></div>
+
+  <footer>
+    <a href="#" id="openOptions">⚙ Profile &amp; Resume</a>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

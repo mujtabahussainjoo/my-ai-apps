@@ -32,7 +32,10 @@
     email: "email",
     phone: "phone",
     phonenumber: "phone",
-    phone_devicetypeid: null,
+    phone_devicetypeid: "phoneDeviceType",
+    phonedevicetypeid: "phoneDeviceType",
+    referralsource: "referral",
+    howdidyouhearaboutus: "referral",
     location: "location",
     location_country: "country",
     location_city: "city",
@@ -65,6 +68,14 @@
   };
 
   const KEYWORDS = [
+    // specific full-question matches FIRST — they must beat the generic
+    // company/country/phone regexes further down
+    ["phoneDeviceType", /\b(phone[\s_-]?device[\s_-]?type|device[\s_-]?type)\b/i],
+    ["workedWithCompany", /\b(currently\s+or\s+have\s+you\s+previously|have\s+you\s+previously\s+worked|previously\s+worked\s+with|worked\s+with\s+[\s\S]{0,60}?\s+in\s+any\s+of\s+the\s+following)\b/i],
+    ["sponsorship", /\b((?:require|need)s?\s+(?:support|sponsorship)|support\s+to\s+(?:obtain|maintain)|maintain\s+(?:my\s+)?work\s+authorization)\b/i],
+    ["workAuthorization", /\b(legally\s+authoriz|authoriz\w*\s+to\s+work|right\s+to\s+work|eligible\s+to\s+work|work\s+authorization)\b/i],
+    ["referral", /\b(how\s+did\s+you\s+hear|hear\s+about\s+us)\b/i],
+    ["noticePeriod", /\b(notice\s*period|serving\s*notice|notice\s*days)\b/i],
     ["firstName", /\b(first[\s_-]?name|given[\s_-]?name|fname)\b/i],
     ["lastName", /\b(last[\s_-]?name|surname|family[\s_-]?name|lname)\b/i],
     ["fullName", /\b(full[\s_-]?name|your[\s_-]?name|candidate[\s_-]?name)\b/i],
@@ -94,7 +105,7 @@
     ["salaryExpected", /\b(expected[\s_-]?pay|pay[\s_-]?expectation)\b/i],
     ["workAuthorization", /\b(work[\s_-]?authoriz|legally[\s_-]?authoriz|right[\s_-]?to[\s_-]?work|eligible[\s_-]?to[\s_-]?work)\b/i],
     ["sponsorship", /\b(sponsor|visa[\s_-]?sponsor|require[\s_-]?sponsor)\b/i],
-    ["startDate", /\b(start[\s_-]?date|available[\s_-]?(from|date)|notice[\s_-]?period|earliest[\s_-]?start)\b/i],
+    ["startDate", /\b(start[\s_-]?date|available[\s_-]?(from|date)|earliest[\s_-]?start)\b/i],
     ["summary", /\b(cover[\s_-]?letter|why[\s_-]?(do|are|should)|tell[\s_-]?us[\s_-]?about|summary|objective|about[\s_-]?yourself|additional[\s_-]?information)\b/i],
     ["skills", /\b(skills?|technologies|competenc|tech[\s_-]?stack|tools)\b/i],
     ["referral", /\b(how[\s_-]?did[\s_-]?you[\s_-]?hear|referral|source)\b/i],
@@ -108,7 +119,16 @@
     sponsorship: /\bsponsor/i,
     startDate: /\b(start|available|notice)/i,
     referral: /\b(hear|referral|source)/i,
+    workedWithCompany: /\b(worked|previously|employee|candidate|alumni)/i,
   };
+
+  // Yes/No-style questions whose profile answer is "Yes"/"No"
+  const YES_NO_KEYS = new Set(["workAuthorization", "sponsorship", "workedWithCompany"]);
+  // dropdown/radio questions whose choice the user can teach by picking once
+  const CHOICE_KEYS = new Set([
+    "referral", "phoneDeviceType", "workAuthorization", "sponsorship",
+    "workedWithCompany", "gender", "country", "countryCode", "yearsExperience",
+  ]);
 
   const SENSITIVE = /\b(race|ethnic|veteran|disabilit|orientation|pregnan|age\b|date of birth|birth[\s_-]?date|dob)\b/i;
   const CONSENT = /\b(consent|agree|accept|privacy|terms|policy|authoriz.*contact|allow)/i;
@@ -137,6 +157,23 @@
       if (heading && heading !== el) return heading.textContent.trim();
     }
     return "";
+  }
+
+  // Radios carry only "Yes"/"No" as their own label — the actual question text
+  // lives in the surrounding container. Climb a few parent levels and test the
+  // question text against KEYWORDS.
+  function radioQuestionKey(el) {
+    let node = el;
+    for (let i = 0; i < 4 && node; i++) {
+      node = node.parentElement;
+      if (!node) break;
+      const t = (node.textContent || "").replace(/\s+/g, " ").trim();
+      if (t.length < 25) continue;
+      if (t.length > 400) break;
+      for (const [key, rx] of KEYWORDS) if (rx.test(t)) return key;
+      break;
+    }
+    return undefined;
   }
 
   function classify(el) {
@@ -207,6 +244,49 @@
       return null;
     }
 
+    // Notice period: options like "Immediate", "15 days", "1 month", "60 days" —
+    // normalize every option to days and match the requested number
+    if (key === "noticePeriod") {
+      const days = parseInt(value, 10);
+      if (!isNaN(days)) {
+        const optDays = (t) => {
+          const m = t.match(/(\d+)\s*(day|month|week|year|yr)/i);
+          if (!m) return /immediate|now/i.test(t) ? 0 : null;
+          const n = Number(m[1]);
+          const u = m[2].toLowerCase();
+          if (u.startsWith("month")) return n * 30;
+          if (u.startsWith("week")) return n * 7;
+          if (u.startsWith("yr") || u.startsWith("year")) return n * 365;
+          return n;
+        };
+        const norm = usable.map((x) => ({ o: x.o, t: x.t, d: optDays(x.t.toLowerCase()) })).filter((x) => x.d !== null);
+        const exact = norm.find((x) => x.d === days && !/less|more|over|under/i.test(x.t)) ||
+                      norm.find((x) => x.d === days);
+        if (exact) return exact.o;
+        const close = norm.filter((x) => x.d >= days).sort((a, b) => a.d - b.d)[0];
+        if (close) return close.o;
+        const open = norm.filter((x) => x.d < days).sort((a, b) => b.d - a.d)[0];
+        if (open) return open.o;
+      }
+      const lower = (value || "").toLowerCase();
+      const partial = usable.find((x) => x.t.toLowerCase().includes(lower) || lower.includes(x.t.toLowerCase()));
+      return partial ? partial.o : null;
+    }
+
+    // exact / partial text match first — learned & profile answers are option
+    // texts (e.g. "Social Media : LinkedIn", "Mobile", "Yes", "No")
+    const lower = (value || "").toLowerCase();
+    if (lower) {
+      const exact = usable.find((x) => x.t.toLowerCase() === lower);
+      if (exact) return exact.o;
+      // prefer the most specific option: one that contains the full value,
+      // else the longest option contained in the value
+      const containing = usable.find((x) => x.t.toLowerCase().includes(lower));
+      if (containing) return containing.o;
+      const contained = usable.filter((x) => lower.includes(x.t.toLowerCase()));
+      if (contained.length) return contained.reduce((a, b) => (b.t.length > a.t.length ? b : a)).o;
+    }
+    // yes/no fallback for questions whose answer is a plain Yes/No
     const hint = CHOICE_HINTS[key];
     if (hint) {
       const yes = /^y/i.test(value || "");
@@ -214,17 +294,8 @@
       const noOpt = usable.find((x) => /^(no|n)\b/i.test(x.t));
       if (yes && yesOpt) return yesOpt.o;
       if (!yes && noOpt) return noOpt.o;
-    }
-    const lower = (value || "").toLowerCase();
-    if (lower) {
-      const exact = usable.find((x) => x.t.toLowerCase() === lower);
-      if (exact) return exact.o;
-      const partial = usable.find((x) => x.t.toLowerCase().includes(lower) || lower.includes(x.t.toLowerCase()));
-      if (partial) return partial.o;
-      if (hint) {
-        const kw = usable.find((x) => hint.test(x.t));
-        if (kw) return kw.o;
-      }
+      const kw = usable.find((x) => hint.test(x.t));
+      if (kw) return kw.o;
     }
     return null;
   }
@@ -239,6 +310,28 @@
       Array.from(select.options).find((o) => o.text.trim().toLowerCase().startsWith(t)) ||
       null
     );
+  }
+
+  // Yes/No radio groups: pick the radio whose label matches the answer.
+  // Auto mode never overrides a group that already has a selection.
+  function fillRadioGroup(anyRadio, value, report, isAuto) {
+    const group = anyRadio.name
+      ? Array.from(document.querySelectorAll(`input[type='radio'][name='${CSS.escape(anyRadio.name)}']`))
+      : [anyRadio];
+    if (group.some((r) => r.checked) && isAuto) return;
+    const yes = /^y/i.test(value);
+    const target = group.find((r) => {
+      const lab = (
+        (r.labels?.[0]?.textContent || labelText(r) || r.getAttribute("aria-label") || "") + " " + r.value
+      ).trim().toLowerCase();
+      return yes ? /^(yes|y)\b/i.test(lab) : /^(no|n)\b/i.test(lab);
+    });
+    if (target && !target.checked) {
+      suppressUntil = Date.now() + 1000;
+      target.click();
+      report.filled.push(target === anyRadio ? anyRadio.getAttribute("data-automation-id") || "radio" : "radio-group");
+      mark(target);
+    }
   }
 
   function mark(el) {
@@ -332,8 +425,8 @@
   }
 
   async function runFill(trigger) {
-    const { profile = {}, settings = {}, learnedMappings = {}, overrides = {} } =
-      await chrome.storage.local.get(["profile", "settings", "learnedMappings", "overrides"]);
+    const { profile = {}, settings = {}, learnedMappings = {}, overrides = {}, learnedChoices = {} } =
+      await chrome.storage.local.get(["profile", "settings", "learnedMappings", "overrides", "learnedChoices"]);
     const enabled = settings.enabled !== false;
     const report = { trigger, filled: [], uploaded: null, errors: [], advanced: false, submitted: false };
     const experience = Array.isArray(profile.experience) ? profile.experience : [];
@@ -434,7 +527,16 @@
           }
           continue;
         }
-        if (el.type === "radio") continue;
+        if (el.type === "radio") {
+          // Yes/No-style radio groups (legal authorization, sponsorship,
+          // "worked with company before") — fill from learned choice/profile
+          const rKey = radioQuestionKey(el) ?? keyOf.get(el);
+          if (rKey && (YES_NO_KEYS.has(rKey) || CHOICE_KEYS.has(rKey))) {
+            const value = String(learnedChoices[rKey] ?? profile[rKey] ?? "").trim();
+            if (value) fillRadioGroup(el, value, report, isAuto);
+          }
+          continue;
+        }
 
         const key = keyOf.get(el);
 
@@ -490,7 +592,7 @@
             }
             continue;
           }
-          const opt = pickOption(el, key, profile[key] ?? "");
+          const opt = pickOption(el, key, learnedChoices[key] ?? profile[key] ?? "");
           if (opt && !opt.selected && (isBlank(el) || !isAuto)) {
             suppressUntil = Date.now() + 1000;
             el.value = opt.value;
@@ -729,9 +831,34 @@
       if (!el || !el.matches || !["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) return;
       userEdited.add(el);
       if (el.type === "file") return; // never store fakepath values as overrides
-      if (!el.id && !el.name) return; // ambiguous repeated field — can't override safely
       const sig = fieldSignature(el);
-      const value = (el.value || "").trim();
+
+      // capture the human-readable answer (option text / radio label), not the
+      // raw value — option values are unstable across job portals
+      let value = (el.value || "").trim();
+      if (el.tagName === "SELECT") value = el.selectedOptions?.[0]?.textContent.trim() || value;
+      if (el.type === "radio") {
+        if (!el.checked) return; // only the newly selected radio
+        value = (el.labels?.[0]?.textContent || labelText(el) || "").trim() || value;
+      }
+
+      // learn which option the user chose for known choice questions — reused
+      // on every future form, regardless of field signature
+      const key = el.type === "radio" ? radioQuestionKey(el) : classify(el);
+      if (key && CHOICE_KEYS.has(key) && value) {
+        chrome.storage.local.get(["learnedChoices"], ({ learnedChoices = {} }) => {
+          learnedChoices[key] = value;
+          chrome.storage.local.set({ learnedChoices });
+        });
+        if (sig && !/^(input|textarea|select)$/i.test(sig)) {
+          chrome.storage.local.get(["learnedMappings"], ({ learnedMappings = {} }) => {
+            learnedMappings[sig] = key;
+            chrome.storage.local.set({ learnedMappings });
+          });
+        }
+      }
+
+      if (!el.id && !el.name) return; // ambiguous repeated field — can't override safely
       if (!sig || !value) return;
       // skip if multiple fields share this signature (repeated entry blocks)
       if (el.name) {

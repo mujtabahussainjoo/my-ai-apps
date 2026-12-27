@@ -22,8 +22,12 @@ const PROFILE_FIELDS = [
   ["currentCompany", "Current Company"],
   ["currentCtc", "Current CTC / Salary"],
   ["salaryExpected", "Expected Salary (e.g. Yes/No answers use dropdowns)", "text"],
-  ["workAuthorization", "Work Authorization answer (e.g. Yes)", "text"],
-  ["sponsorship", "Need Sponsorship answer (e.g. No)", "text"],
+  ["workAuthorization", "Legally authorized to work? (e.g. Yes)", "text"],
+  ["sponsorship", "Need support/sponsorship for work authorization? (e.g. No)", "text"],
+  ["workedWithCompany", "Currently/previously worked with this company? (e.g. No)", "text"],
+  ["referral", "How Did You Hear About Us (e.g. Social Media : LinkedIn)", "text", "full"],
+  ["phoneDeviceType", "Phone Device Type (e.g. Mobile)", "text"],
+  ["noticePeriod", "Notice Period in days (e.g. 30)", "number"],
   ["gender", "Gender (voluntary disclosure — e.g. Male)", "text"],
   ["startDate", "Available Start (e.g. Immediate)", "text"],
   ["skills", "Skills (comma-separated)", "text", "full"],
@@ -559,6 +563,30 @@ $("importData").addEventListener("change", async (e) => {
   }
   if (!profile.gender) {
     profile.gender = "Male";
+    changed = true;
+  }
+  if (!profile.referral) {
+    profile.referral = "Social Media : LinkedIn";
+    changed = true;
+  }
+  if (!profile.phoneDeviceType) {
+    profile.phoneDeviceType = "Mobile";
+    changed = true;
+  }
+  if (!profile.noticePeriod) {
+    profile.noticePeriod = 30;
+    changed = true;
+  }
+  if (!profile.workAuthorization) {
+    profile.workAuthorization = "Yes";
+    changed = true;
+  }
+  if (!profile.sponsorship) {
+    profile.sponsorship = "No";
+    changed = true;
+  }
+  if (!profile.workedWithCompany) {
+    profile.workedWithCompany = "No";
     changed = true;
   }
   if (changed) chrome.storage.local.set({ profile });

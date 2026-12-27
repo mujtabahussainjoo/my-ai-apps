@@ -1,0 +1,2 @@
+CREATE DATABASE crypto_test;
+GRANT ALL PRIVILEGES ON DATABASE crypto_test TO crypto;

@@ -166,7 +166,7 @@ def analyze_pair(df: pd.DataFrame, symbol: str, timeframe: str) -> PairAnalysis:
         overbought=overbought,
         oversold=oversold,
         breakout=breakout,
-        breakdown=breakout,
+        breakdown=breakdown,
         consolidation=consolidation,
         volume_confirmed=volume_confirmed,
         bb_position=_f(last["bb_pctb"]),

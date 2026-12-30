@@ -131,6 +131,8 @@ def agent_status(db: DbSession, current_user: CurrentUser) -> dict:
 
     return {
         "state": state.state,
+        "paused_reason": state.paused_reason if state.state == "paused" else None,
+        "state_updated_at": state.updated_at.isoformat() if state.updated_at else None,
         "auto_trade": account.auto_trade,
         "current_balance": valuation["cash_balance"],
         "total_value": valuation["total_value"],
@@ -180,7 +182,7 @@ def agent_control(payload: AgentModeRequest, db: DbSession, current_user: Curren
     return {
         "state": row.state,
         "message": {
-            "running": "Agent RUNNING — it scans, decides, executes and manages positions autonomously.",
+            "running": "Agent RUNNING — it scans, decides, executes and manages positions autonomously. Kill-switch counters reset from now: only trades closed after this resume are judged against the loss-streak and daily-loss protections.",
             "paused": "Agent PAUSED — no new trades will open. Existing positions keep their stop-loss protection.",
         }[row.state],
     }
@@ -277,7 +279,19 @@ def list_positions(
     if open_only:
         query = query.where(DemoPosition.status == PositionStatus.open)
     rows = db.execute(query.order_by(DemoPosition.opened_at.desc()).limit(200)).scalars().all()
-    return [PositionOut.model_validate(r) for r in rows]
+    out = []
+    for position in rows:
+        data = PositionOut.model_validate(position)
+        if position.status == PositionStatus.open:
+            price = demo_engine.get_latest_price(db, position.trading_pair_id)
+            if price is not None:
+                mark = demo_engine._dec(price)
+                qty = demo_engine._dec(position.quantity_base)
+                data.mark_price = mark
+                data.value = demo_engine._q(qty * mark)
+                data.unrealized_pnl = demo_engine._q((mark - demo_engine._dec(position.avg_entry_price)) * qty)
+        out.append(data)
+    return out
 
 
 @router.post("/positions/{position_id}/close", response_model=TradeOut)

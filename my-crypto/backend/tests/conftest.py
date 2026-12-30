@@ -60,15 +60,24 @@ def clean_market_tables(db):
 
 
 @pytest.fixture
-def auth_headers(client):
+def current_user(client, db):
+    """Register a user via the API and return the DB row (the token's identity)."""
+    from app.db.models import User as UserModel
+
     email = f"user-{os.urandom(4).hex()}@example.com"
     resp = client.post(
         "/api/v1/auth/register",
         json={"email": email, "password": "SuperSecret123", "display_name": "Tester"},
     )
     assert resp.status_code == 201, resp.text
-    tokens = resp.json()
-    return {"Authorization": f"Bearer {tokens['access_token']}"}
+    return db.query(UserModel).filter(UserModel.email == email).one()
+
+
+@pytest.fixture
+def auth_headers(current_user):
+    from app.core.security import create_access_token
+
+    return {"Authorization": f"Bearer {create_access_token(str(current_user.id))}"}
 
 
 @pytest.fixture

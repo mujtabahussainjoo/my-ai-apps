@@ -51,6 +51,24 @@ class TestDomainScoring:
     def test_technical_insufficient_neutral(self):
         assert scoring._score_technical({"status": "insufficient_data"}) == 50.0
 
+    def test_technical_primary_timeframe_respected(self):
+        # Without primary_timeframe the 4h analysis is used (backwards compat).
+        base = {
+            "status": "ok",
+            "trend_alignment": {"uptrend_count": 1, "downtrend_count": 0, "range_count": 0},
+            "timeframes": {
+                "1d": {"analysis": {"rsi_14": 25.0, "macd_hist": -5.0, "breakdown": True}},
+                "4h": {"analysis": {"rsi_14": 58.0, "macd_hist": 5.0, "adx_14": 30.0}},
+            },
+        }
+        assert scoring._score_technical(base) == scoring._score_technical(base)
+        legacy = scoring._score_technical(base)
+        # 4h analysis is bullish (rsi 58, macd +5, adx 30) -> positive tilt.
+        assert legacy > 50
+        # With primary_timeframe=1d the bearish 1d analysis drives the score.
+        explicit = dict(base, primary_timeframe="1d")
+        assert scoring._score_technical(explicit) < legacy
+
     def test_fundamental_strong(self):
         fa = {
             "status": "ok",

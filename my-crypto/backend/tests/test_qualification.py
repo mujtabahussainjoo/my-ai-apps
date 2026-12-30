@@ -141,7 +141,7 @@ def test_fails_when_net_pnl_negative(db, clean_market_tables):
     assert result["qualified"] is False
 
 
-def test_activate_blocked_without_qualification(client, auth_headers, clean_market_tables, monkeypatch):
+def test_activate_blocked_without_qualification(clean_market_tables, client, auth_headers, monkeypatch):
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "live_trading_enabled", True)
@@ -154,7 +154,7 @@ def test_activate_blocked_without_qualification(client, auth_headers, clean_mark
     assert "not qualified" in resp.json()["detail"]
 
 
-def test_activate_blocked_on_wrong_phrase(client, auth_headers, clean_market_tables):
+def test_activate_blocked_on_wrong_phrase(clean_market_tables, client, auth_headers):
     resp = client.post(
         "/api/v1/live/activate", headers=auth_headers, json={"confirmation_phrase": "yes"}
     )
@@ -162,7 +162,7 @@ def test_activate_blocked_on_wrong_phrase(client, auth_headers, clean_market_tab
     assert "ENABLE LIVE SPOT TRADING" in resp.json()["detail"]
 
 
-def test_qualification_endpoint(client, auth_headers, db, clean_market_tables):
+def test_qualification_endpoint(clean_market_tables, client, auth_headers, db):
     resp = client.get("/api/v1/live/qualification", headers=auth_headers)
     assert resp.status_code == 200
     body = resp.json()

@@ -184,3 +184,118 @@ class TestOrchestrator:
         record = summary["decisions"][0]
         analyses = db.execute(select(AgentAnalysis)).scalars().all()
         assert any("Synthetic LLM" in (a.payload or {}).get("summary", "") for a in analyses)
+
+    def test_confidence_calibrates_from_agent_trade_history(self, db, clean_market_tables, demo_account, no_network_sentiment, no_network_fundamentals, monkeypatch):
+        """past_performance from closed agent trades must shift the persisted confidence."""
+        from datetime import timedelta
+
+        from app.db.models import DemoOrder, DemoPosition, DemoTrade, ExitReason, OrderSide, OrderStatus, OrderType, PositionStatus
+
+        def run_and_confidence():
+            db.expire_all()
+            summary = orchestrator.run_full_analysis(db, timeframe="4h", candidate_limit=3)
+            recs = db.execute(select(TradeRecommendation)).scalars().all()
+            return summary["decisions"][0], max(r.confidence for r in recs)
+
+        seed_uptrend(db)
+        # Monkeypatch scoring.confidence_score to record the past_performance passed.
+        captured = {}
+
+        import app.agents.scoring as scoring_mod
+
+        original = scoring_mod.confidence_score
+
+        def spy(weighted, quality, past_performance=None):
+            captured["past"] = past_performance
+            return original(weighted, quality, past_performance=past_performance)
+
+        monkeypatch.setattr(scoring_mod, "confidence_score", spy)
+        # Also patch the name imported inside decide (it does scoring.confidence_score via module attr).
+        decision_no_history, _ = run_and_confidence()
+        assert captured["past"] is not None
+        assert captured["past"]["count"] == 0
+
+        # Seed 20 losing agent trades on the planning account (win rate 0%).
+        position = DemoPosition(
+            account_id=demo_account.id,
+            trading_pair_id=db.scalar(select(TradingPair).limit(1)).id,
+            symbol="SCEN/USDT",
+            status=PositionStatus.closed,
+            quantity_base=Decimal("0"),
+            avg_entry_price=Decimal("100"),
+        )
+        db.add(position)
+        db.flush()
+        order = DemoOrder(
+            account_id=demo_account.id,
+            user_id=demo_account.user_id,
+            trading_pair_id=position.trading_pair_id,
+            symbol="SCEN/USDT",
+            side=OrderSide.buy,
+            order_type=OrderType.market,
+            status=OrderStatus.filled,
+            requested_price=Decimal("100"),
+            filled_price=Decimal("100"),
+            quantity_base=Decimal("1"),
+            filled_quantity_base=Decimal("1"),
+            filled_at=datetime.now(timezone.utc) - timedelta(days=2),
+            taken_by="agent",
+        )
+        db.add(order)
+        db.flush()
+        for _ in range(20):
+            db.add(
+                DemoTrade(
+                    account_id=demo_account.id,
+                    position_id=position.id,
+                    order_id=order.id,
+                    symbol="SCEN/USDT",
+                    side=OrderSide.sell,
+                    entry_price=Decimal("100"),
+                    exit_price=Decimal("95"),
+                    quantity_base=Decimal("1"),
+                    gross_pnl=Decimal("-5"),
+                    fees=Decimal("0.1"),
+                    net_pnl=Decimal("-5.1"),
+                    pnl_pct=Decimal("-5.1"),
+                    exit_reason=ExitReason.stop_loss,
+                    opened_at=datetime.now(timezone.utc) - timedelta(days=2),
+                    closed_at=datetime.now(timezone.utc) - timedelta(days=1),
+                    taken_by="agent",
+                )
+            )
+        db.commit()
+
+        captured.clear()
+        db.expire_all()
+        summary = orchestrator.run_full_analysis(db, timeframe="4h", candidate_limit=3)
+        recs = db.execute(select(TradeRecommendation).order_by(TradeRecommendation.created_at.desc())).scalars().all()
+        past = captured["past"]
+        assert past is not None
+        assert past["count"] == 20
+        assert past["win_rate"] == 0.0
+
+        # Recompute expected calibrated confidence vs uncalibrated for the same run.
+        rec = recs[0]
+        scores = rec.scores or {}
+        weighted = scores.get("weighted_total", 0)
+        quality = scores.get("evidence_quality", 0)
+        uncalibrated = original(weighted, quality)
+        calibrated = original(weighted, quality, past_performance=past)
+        assert rec.confidence == pytest.approx(Decimal(str(calibrated)), abs=Decimal("0.05"))
+        assert calibrated < uncalibrated  # losing history lowers confidence
+
+    def test_db_strategy_weights_drive_decision(self, db, clean_market_tables, demo_account, no_network_sentiment, no_network_fundamentals):
+        from app.db.models import StrategyWeights
+
+        seed_uptrend(db)
+        weights = {"technical": 0.80, "fundamental": 0.05, "chart": 0.05, "sentiment": 0.05, "liquidity": 0.05}
+        db.add(StrategyWeights(user_id=demo_account.user_id, weights=weights, min_confidence_trade=Decimal("75"), version=1))
+        db.commit()
+        summary = orchestrator.run_full_analysis(db, timeframe="4h", candidate_limit=3)
+        record = summary["decisions"][0]
+        scores = record["scores"]
+        expected = sum(scores[d] * w for d, w in weights.items())
+        assert record["weighted_total"] == pytest.approx(expected, abs=0.5)
+        rec = db.execute(select(TradeRecommendation).order_by(TradeRecommendation.created_at.desc())).scalars().first()
+        assert rec.scores["weights"] == weights

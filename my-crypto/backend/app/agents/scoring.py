@@ -12,14 +12,32 @@ DEFAULT_WEIGHTS = {
     "liquidity": 0.15,
 }
 
+DEFAULT_RULE_PARAMS = {
+    "rsi_band": [50.0, 68.0],
+    "adx_gate": 25.0,
+    "breakout_bonus": 8.0,
+    "breakdown_penalty": 10.0,
+    "volume_bonus": 8.0,
+}
+
+
+def merge_rule_params(params: dict[str, Any] | None) -> dict[str, Any]:
+    merged = dict(DEFAULT_RULE_PARAMS)
+    if params:
+        for key in DEFAULT_RULE_PARAMS:
+            if key in params:
+                merged[key] = params[key]
+    return merged
+
 
 def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
     return max(low, min(high, value))
 
 
-def _score_technical(ta: dict[str, Any]) -> float:
+def _score_technical(ta: dict[str, Any], rule_params: dict[str, Any] | None = None) -> float:
     if ta.get("status") == "insufficient_data":
         return 50.0
+    rp = merge_rule_params(rule_params)
     score = 40.0
     alignment = ta.get("trend_alignment", {})
     tf = ta.get("timeframes", {})
@@ -31,12 +49,18 @@ def _score_technical(ta: dict[str, Any]) -> float:
         score += 20
     elif downtrend_count / total >= 0.5:
         score -= 20
-    primary = tf.get("4h", tf.get("1h", {})).get("analysis", {})
+    primary = (
+        tf.get(str(ta.get("primary_timeframe") or "4h"))
+        or tf.get("4h")
+        or tf.get("1h")
+        or {}
+    ).get("analysis", {})
     rsi = primary.get("rsi_14")
     if isinstance(rsi, (int, float)):
-        if 50 <= rsi <= 68:
+        band_low, band_high = rp["rsi_band"]
+        if band_low <= rsi <= band_high:
             score += 10
-        elif 40 <= rsi < 50:
+        elif 40 <= rsi < band_low:
             score += 4
         elif rsi > 78:
             score -= 8
@@ -52,14 +76,14 @@ def _score_technical(ta: dict[str, Any]) -> float:
     if primary.get("macd_cross_down"):
         score -= 5
     if primary.get("volume_confirmed"):
-        score += 8
+        score += float(rp["volume_bonus"])
     if primary.get("breakout"):
-        score += 8
+        score += float(rp["breakout_bonus"])
     if primary.get("breakdown"):
-        score -= 10
+        score -= float(rp["breakdown_penalty"])
     adx = primary.get("adx_14")
     if isinstance(adx, (int, float)):
-        if adx >= 25:
+        if adx >= float(rp["adx_gate"]):
             score += 6
         elif adx < 15:
             score -= 4
@@ -218,9 +242,9 @@ def _score_liquidity(liq: dict[str, Any]) -> float:
     return _clamp(score)
 
 
-def compute_domain_scores(evidence: dict[str, Any]) -> DomainScores:
+def compute_domain_scores(evidence: dict[str, Any], rule_params: dict[str, Any] | None = None) -> DomainScores:
     return DomainScores(
-        technical=_score_technical(evidence.get("technical", {})),
+        technical=_score_technical(evidence.get("technical", {}), rule_params),
         fundamental=_score_fundamental(evidence.get("fundamental", {})),
         chart=_score_chart(evidence.get("chart", {})),
         sentiment=_score_sentiment(evidence.get("sentiment", {})),

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 import ccxt
 
@@ -47,8 +46,12 @@ class ExchangeClient:
             if m.get("quote") == "USDT"
         ]
 
-    def fetch_ohlcv(self, symbol: str, timeframe: str, limit: int = 300) -> list[list]:
-        return self.exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    def fetch_ohlcv(
+        self, symbol: str, timeframe: str, limit: int = 300, since: int | None = None
+    ) -> list[list]:
+        return self.exchange.fetch_ohlcv(
+            symbol, timeframe=timeframe, limit=limit, since=since
+        )
 
     def fetch_tickers(self, symbols: list[str] | None = None) -> dict[str, dict]:
         try:

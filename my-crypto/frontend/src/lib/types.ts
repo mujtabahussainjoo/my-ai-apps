@@ -127,6 +127,9 @@ export interface Position {
   stop_loss: string | null;
   take_profit: string | null;
   realized_pnl: string;
+  mark_price: string | null;
+  value: string | null;
+  unrealized_pnl: string | null;
   recommendation_id: string | null;
   taken_by: "manual" | "agent";
   opened_at: string;

@@ -105,7 +105,7 @@ class TestMarketOrders:
 
     def test_sell_without_position_rejected(self, db, trader):
         user, account, pair = trader
-        with pytest.raises(ValueError, match="Insufficient position"):
+        with pytest.raises(ValueError, match="No open position"):
             demo_engine.place_order(
                 db, account, user.id, pair.id, side="sell", order_type="market", quantity_base=Decimal("1")
             )
@@ -326,6 +326,43 @@ class TestExecuteRecommendation:
         db.commit()
         with pytest.raises(ValueError, match="expired"):
             demo_engine.execute_recommendation(db, account, user.id, rec.id)
+
+    def test_undersized_account_downscales_order(self, db, trader):
+        # Planned size 500 (risk-planned against full equity) but the account
+        # only holds 167 -> order is clamped by the binding cap (open-risk
+        # budget) instead of being skipped or deploying all cash.
+        user, account, pair = trader
+        account.current_balance = Decimal("167.5857180600")
+        rec = self._rec(db, pair, size=Decimal("500"))
+        order = demo_engine.execute_recommendation(db, account, user.id, rec.id)
+        db.commit()
+        assert order.status == "filled"
+        assert order.quote_amount is not None
+        assert Decimal(order.quote_amount) <= Decimal("67.2")
+        assert Decimal(order.quote_amount) > Decimal("60")
+        db.refresh(rec)
+        assert rec.status == "executed"
+
+    def test_tiny_balance_rejected_and_rec_stays_active(self, db, trader):
+        user, account, pair = trader
+        account.current_balance = Decimal("1")
+        rec = self._rec(db, pair, size=Decimal("500"))
+        with pytest.raises(ValueError, match="Balance too small"):
+            demo_engine.execute_recommendation(db, account, user.id, rec.id)
+        db.rollback()
+        db.refresh(rec)
+        assert rec.status == "active"
+
+    def test_failed_order_leaves_rec_active(self, db, trader, monkeypatch):
+        user, account, pair = trader
+        rec = self._rec(db, pair, size=Decimal("500"))
+
+        monkeypatch.setattr(demo_engine, "get_latest_price", lambda db_, pair_id: None)
+        with pytest.raises(ValueError):
+            demo_engine.execute_recommendation(db, account, user.id, rec.id)
+        db.rollback()
+        db.refresh(rec)
+        assert rec.status == "active"
 
     def test_demo_isolated_from_live(self, db, trader):
         user, account, pair = trader

@@ -272,7 +272,7 @@ class TestAPI:
         assert "api_key" not in body and "api_secret" not in body
         assert body["status"] == "unverified"
 
-    def test_order_flow_requires_confirmation(self, client, auth_headers, db, clean_market_tables, monkeypatch):
+    def test_order_flow_requires_confirmation(self, clean_market_tables, client, auth_headers, db, monkeypatch):
         monkeypatch.setattr(settings, "live_trading_enabled", True)
         user_email_resp = client.get("/api/v1/auth/me", headers=auth_headers)
         from app.db.models import Cryptocurrency
@@ -318,7 +318,7 @@ class TestAPI:
         assert confirm.json()["status"] == "filled"
         assert confirm.json()["exchange_order_id"] == "EX-1"
 
-    def test_orders_require_account_activation(self, client, auth_headers, db, clean_market_tables, monkeypatch):
+    def test_orders_require_account_activation(self, clean_market_tables, client, auth_headers, db, monkeypatch):
         monkeypatch.setattr(settings, "live_trading_enabled", True)
         from app.db.models import Cryptocurrency
 

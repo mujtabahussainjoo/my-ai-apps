@@ -108,18 +108,12 @@ export default function DemoTerminalPage() {
 
   const liveSymbols = Array.from(new Set((positions ?? []).map((p) => p.symbol))).slice(0, 40);
   const { tickers: liveTickers } = useLivePrices(liveSymbols);
-  const livePositionsValue = (positions ?? []).reduce((sum, p) => {
-    const t = liveTickers[p.symbol];
-    const price = t?.price ?? parseFloat(p.avg_entry_price);
-    return sum + parseFloat(p.quantity_base) * price;
-  }, 0);
-  const liveUnrealized = (positions ?? []).reduce((sum, p) => {
-    const t = liveTickers[p.symbol];
-    const price = t?.price ?? parseFloat(p.avg_entry_price);
-    return sum + (price - parseFloat(p.avg_entry_price)) * parseFloat(p.quantity_base);
-  }, 0);
-  const liveTotal = parseFloat(valuation?.cash_balance ?? "0") + livePositionsValue;
-  const liveCount = (positions ?? []).filter((p) => liveTickers[p.symbol]).length;
+
+  // Single source of truth: the backend valuation (same prices the engine
+  // trades on and the same numbers shown on Overview/Performance).
+  const positionsValue = parseFloat(valuation?.positions_value ?? "0");
+  const totalValue = parseFloat(valuation?.total_value ?? "0");
+  const unrealized = parseFloat(valuation?.unrealized_pnl ?? "0");
 
   return (
     <div>
@@ -161,13 +155,12 @@ export default function DemoTerminalPage() {
 
       <div className="mb-4 grid grid-cols-2 gap-3 md:grid-cols-4">
         <Stat label="Cash balance" value={<Money value={valuation?.cash_balance ?? 0} />} />
-        <Stat label="Positions value" value={<Money value={livePositionsValue} />} sub={liveCount > 0 ? `live · ${liveCount} updating` : undefined} />
-        <Stat label="Total value" value={<Money value={liveTotal} />} sub={liveCount > 0 ? "updates every tick" : undefined} />
+        <Stat label="Positions value" value={<Money value={positionsValue} />} />
+        <Stat label="Total value" value={<Money value={totalValue} />} />
         <Stat
           label="Unrealized P&L"
-          value={<Money value={liveUnrealized} />}
-          tone={liveUnrealized >= 0 ? "green" : "red"}
-          sub={liveCount > 0 ? "live" : undefined}
+          value={<Money value={unrealized} />}
+          tone={unrealized >= 0 ? "green" : "red"}
         />
       </div>
 
@@ -250,10 +243,9 @@ export default function DemoTerminalPage() {
           ) : (
             <Table head={["Symbol", "Qty", "Entry", "Price", "Value", "Unrl P&L", "SL", "TP", "By", ""]}>
               {positions.map((p) => {
-                const t = liveTickers[p.symbol];
-                const price = t?.price ?? null;
-                const value = price !== null ? parseFloat(p.quantity_base) * price : null;
-                const unrl = price !== null ? (price - parseFloat(p.avg_entry_price)) * parseFloat(p.quantity_base) : null;
+                const price = p.mark_price !== null ? parseFloat(p.mark_price) : null;
+                const value = p.value !== null ? parseFloat(p.value) : null;
+                const unrl = p.unrealized_pnl !== null ? parseFloat(p.unrealized_pnl) : null;
                 return (
                 <tr key={p.id} className="border-b border-[#1a2231]">
                   <td className="px-3 py-2 font-medium">{p.symbol}</td>
@@ -261,7 +253,7 @@ export default function DemoTerminalPage() {
                   <td className="px-3 py-2">{fmtPrice(p.avg_entry_price)}</td>
                   <td className="px-3 py-2">
                     {price !== null ? fmtPrice(String(price)) : "-"}
-                    {t && <span className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-green-500 animate-pulse" />}
+                    {liveTickers[p.symbol] && <span className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-green-500 animate-pulse" />}
                   </td>
                   <td className="px-3 py-2">{value !== null ? <Money value={value} compact /> : "-"}</td>
                   <td className={`px-3 py-2 font-medium ${unrl !== null && unrl >= 0 ? "text-green-500" : "text-red-500"}`}>
@@ -342,6 +334,8 @@ export default function DemoTerminalPage() {
 
 type AgentStatus = {
   state: string;
+  paused_reason: string | null;
+  state_updated_at: string | null;
   auto_trade: boolean;
   open_positions: number;
   agent_trades: number;
@@ -389,7 +383,18 @@ function AgentStatusPanel() {
       actions={
         status && (
           <div className="flex items-center gap-2">
-            <Badge text={status.state.toUpperCase()} tone={status.state === "running" ? "green" : "yellow"} />
+            <div className="flex items-center gap-1">
+              <Badge text={status.state.toUpperCase()} tone={status.state === "running" ? "green" : "yellow"} />
+              {status.state !== "running" && (
+                <Hint
+                  text={
+                    status.paused_reason
+                      ? `Paused because: ${status.paused_reason}. No new trades will open until you resume — existing positions keep their stop-loss protection. Resuming resets the loss-streak/daily-loss counters; only trades closed after the resume are judged.`
+                      : "Agent paused — no new trades will open until you resume. Existing positions keep their stop-loss protection. Resuming resets the kill-switch counters; only trades closed after the resume are judged."
+                  }
+                />
+              )}
+            </div>
             {status.state === "running" ? (
               <>
                 <Button variant="ghost" onClick={() => control(false)} disabled={ctlBusy}>Pause</Button>
@@ -436,6 +441,14 @@ function AgentStatusPanel() {
             <span>{taken.length} demo trades taken</span>
           </div>
 
+          {status?.state !== "running" && (
+            <div className="rounded border border-yellow-500/30 bg-yellow-500/5 p-2 text-xs">
+              <div className="font-semibold text-yellow-500">
+                Agent is {status?.state} — no new trades will open until you resume.
+              </div>
+              {status?.paused_reason && <div className="mt-1 text-[#c6d0dd]">Reason: {status.paused_reason}</div>}
+            </div>
+          )}
           {taken.length > 0 ? (
             <div className="rounded border border-green-500/30 bg-green-500/5 p-2">
               <div className="mb-1 text-xs font-semibold uppercase text-green-500">Trades taken this cycle</div>
@@ -447,6 +460,7 @@ function AgentStatusPanel() {
               ))}
             </div>
           ) : (
+            (!status || status.state === "running") && (
             <div className="rounded border border-[#2c3648] bg-[#171e2b] p-2 text-xs text-[#c6d0dd]">
               <div className="font-semibold text-yellow-500">No trades taken this cycle — no BUY signal fired.</div>
               {best && (
@@ -460,6 +474,7 @@ function AgentStatusPanel() {
                 </div>
               )}
             </div>
+            )
           )}
           {autoExecuted.some((e) => e.error) && (
             <div className="text-xs text-[#8b98ad]">Skipped: {autoExecuted.filter((e) => e.error).map((e) => `${e.symbol} (${e.error})`).join("; ")}</div>

@@ -353,6 +353,9 @@ class TradeRecommendation(Base):
     data_sources: Mapped[list | None] = mapped_column(JSONType)
     scores: Mapped[dict | None] = mapped_column(JSONType)
     expires_at: Mapped[datetime | None] = mapped_column(nullable=True, index=True)
+    outcome: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
+    outcome_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    outcome_r_multiple: Mapped[Decimal | None] = mapped_column(Numeric(10, 4), nullable=True)
     created_at, updated_at = _timestamps()
 
 
@@ -538,6 +541,8 @@ class AgentState(Base):
     id: Mapped[uuid.UUID] = _uuid_pk()
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), unique=True)
     state: Mapped[str] = mapped_column(String(12), default="running", server_default="running")
+    paused_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resumed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
 
 
@@ -574,6 +579,19 @@ class StrategyParam(Base):
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
 
 
+class StrategyWeights(Base):
+    __tablename__ = "strategy_weights"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), unique=True)
+    weights: Mapped[dict] = mapped_column(JSONType)
+    min_confidence_trade: Mapped[Decimal] = mapped_column(Numeric(6, 2), default=Decimal(70))
+    version: Mapped[int] = mapped_column(sa.Integer, default=1)
+    source_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("agent_runs.id"), nullable=True)
+    adopted_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
+
+
 class StrategyOptimization(Base):
     __tablename__ = "strategy_optimizations"
 
@@ -587,6 +605,32 @@ class StrategyOptimization(Base):
     oos_baseline: Mapped[dict | None] = mapped_column(JSONType)
     oos_candidate: Mapped[dict | None] = mapped_column(JSONType)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now(), index=True)
+
+
+class AgentMemory(Base):
+    __tablename__ = "agent_memory"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    kind: Mapped[str] = mapped_column(String(16))  # lesson | pattern | symbol_note
+    symbol: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    text: Mapped[str] = mapped_column(Text)
+    strength: Mapped[Decimal] = mapped_column(Numeric(8, 4), default=Decimal(1))
+    source_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("agent_runs.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now(), index=True)
+    expires_at: Mapped[datetime | None] = mapped_column(nullable=True)
+
+
+class RubricProfile(Base):
+    __tablename__ = "rubric_profiles"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    rule_params: Mapped[dict] = mapped_column(JSONType)  # rsi_band, adx_gate, bonuses
+    version: Mapped[int] = mapped_column(sa.Integer, default=1)
+    active: Mapped[bool] = mapped_column(default=False)
+    source_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("agent_runs.id"), nullable=True)
+    adopted_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
 
 
 class AuditLog(Base):

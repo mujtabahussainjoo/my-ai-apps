@@ -10,7 +10,18 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 
 from app.core.deps import CurrentUser, DbSession
-from app.db.models import AgentAnalysis, AgentRun, RiskSettings, TradeRecommendation
+from app.db.models import (
+    AgentAnalysis,
+    AgentMemory,
+    AgentRun,
+    AgentState,
+    DemoTrade,
+    RiskSettings,
+    RubricProfile,
+    StrategyOptimization,
+    StrategyWeights,
+    TradeRecommendation,
+)
 from app.schemas.trading import PerformanceOut
 
 logger = logging.getLogger(__name__)
@@ -124,11 +135,29 @@ def list_agent_runs(
             status=r.status.value if hasattr(r.status, "value") else str(r.status),
             started_at=r.started_at,
             finished_at=r.finished_at,
-            summary=r.summary,
+            summary=_scoped_summary(r.summary, current_user.id),
             error=r.error,
         )
         for r in rows
     ]
+
+
+def _scoped_summary(summary: dict | None, user_id) -> dict | None:
+    """Hide other accounts' auto-execution results from a run summary.
+
+    Analysis cycles are global but order fills/skips are per-account;
+    only entries belonging to the requesting user (or user-less global
+    entries) are returned.
+    """
+    if not summary:
+        return summary
+    scoped = dict(summary)
+    auto = scoped.get("auto_executed")
+    if isinstance(auto, list):
+        scoped["auto_executed"] = [
+            e for e in auto if isinstance(e, dict) and (e.get("user_id") is None or e.get("user_id") == str(user_id))
+        ]
+    return scoped
 
 
 @router.get("/agents/runs/{run_id}", response_model=AgentRunDetail)
@@ -152,10 +181,108 @@ def get_agent_run(run_id: UUID, db: DbSession, current_user: CurrentUser) -> Age
         status=run.status.value if hasattr(run.status, "value") else str(run.status),
         started_at=run.started_at,
         finished_at=run.finished_at,
-        summary=run.summary,
+        summary=_scoped_summary(run.summary, current_user.id),
         error=run.error,
         analyses=[AgentAnalysisOut.model_validate(a) for a in analyses],
     )
+
+
+class EvolutionStatusOut(BaseModel):
+    agent_state: str
+    optimizer_ready: bool
+    closed_agent_trades: int
+    min_trades_required: int
+    weights: dict
+    weights_version: int
+    weights_adopted: bool
+    min_confidence_trade_override: float | None
+    rubric_params: dict
+    rubric_profile_version: int | None
+    memory_counts: dict
+    recent_memory: list[dict]
+    optimizations: list[dict]
+
+
+@router.get("/agents/evolution", response_model=EvolutionStatusOut)
+def get_evolution_status(db: DbSession, current_user: CurrentUser) -> EvolutionStatusOut:
+    """Current self-evolution state: adopted weights/rubric params, memory and optimization audit."""
+    from sqlalchemy import func
+
+    from app.core.config import settings
+    from app.services.agent_runtime import get_rubric_params, get_state, get_strategy_weights
+
+    state = get_state(db, current_user.id)
+    weights, threshold = get_strategy_weights(db, current_user.id)
+    weights_row = db.scalar(select(StrategyWeights).where(StrategyWeights.user_id == current_user.id))
+    profile = db.scalar(
+        select(RubricProfile).where(RubricProfile.active.is_(True), RubricProfile.user_id == current_user.id)
+    )
+    rubric_params = get_rubric_params(db, current_user.id)
+
+    closed = int(
+        db.scalar(
+            select(func.count())
+            .select_from(DemoTrade)
+            .where(DemoTrade.taken_by == "agent")
+        )
+        or 0
+    )
+    memory_rows = (
+        db.execute(select(AgentMemory).order_by(AgentMemory.created_at.desc()).limit(100))
+        .scalars()
+        .all()
+    )
+    counts: dict[str, int] = {}
+    for row in memory_rows:
+        counts[row.kind] = counts.get(row.kind, 0) + 1
+    opt_rows = (
+        db.execute(
+            select(StrategyOptimization)
+            .where(StrategyOptimization.user_id == current_user.id)
+            .order_by(StrategyOptimization.created_at.desc())
+            .limit(10)
+        )
+        .scalars()
+        .all()
+    )
+    return EvolutionStatusOut(
+        agent_state=state.state,
+        optimizer_ready=closed >= settings.rubric_adopt_required_streak and closed >= 20,
+        closed_agent_trades=closed,
+        min_trades_required=20,
+        weights=weights,
+        weights_version=weights_row.version if weights_row else 0,
+        weights_adopted=weights_row is not None,
+        min_confidence_trade_override=threshold,
+        rubric_params=rubric_params,
+        rubric_profile_version=profile.version if profile else None,
+        memory_counts=counts,
+        recent_memory=[
+            {"kind": m.kind, "symbol": m.symbol, "strength": float(m.strength), "text": m.text}
+            for m in memory_rows[:5]
+        ],
+        optimizations=[
+            {
+                "applied": r.applied,
+                "reason": r.reason,
+                "proposed_params": r.proposed_params,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in opt_rows
+        ],
+    )
+
+
+@router.post("/agents/evolution/rollback")
+def rollback_evolution(db: DbSession, current_user: CurrentUser) -> dict:
+    """Undo the latest adopted rubric-weight change (restores previous state)."""
+    from app.services.agent_runtime import rollback_last_adoption
+
+    result = rollback_last_adoption(db, current_user.id)
+    db.commit()
+    if not result.get("rolled_back"):
+        raise HTTPException(status_code=404, detail=result.get("reason", "nothing to roll back"))
+    return result
 
 
 @router.post("/agents/run-now")

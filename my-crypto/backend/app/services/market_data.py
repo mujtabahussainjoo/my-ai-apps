@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
-from sqlalchemy import select
 
 from app.core.config import settings
 from app.db.models import Cryptocurrency, MarketCandle, MarketSnapshot, TradingPair
@@ -19,7 +18,7 @@ logger = logging.getLogger(__name__)
 STABLECOIN_SYMBOLS = {
     "USDT", "USDC", "DAI", "TUSD", "FDUSD", "USDP", "BUSD", "PYUSD", "USDE",
     "USDS", "SUSD", "USD1", "EURC", "USDD", "GUSD", "HUSD", "ALUSD", "CUSD",
-    "CRVUSD", "MIM", "DOLA", "LUSD", "SUSD", "XUSD", "RLUSD", "USDG",
+    "CRVUSD", "MIM", "DOLA", "LUSD", "XUSD", "RLUSD", "USDG",
 }
 WRAPPED_SYMBOLS = {
     "WBTC", "WETH", "WSTETH", "STETH", "RETH", "CBETH", "WEETH", "WBNB", "WAVAX",
@@ -150,14 +149,14 @@ def sync_universe(db: Session, top_n: int | None = None) -> dict:
 
 def _candle_closed(open_time: datetime, timeframe: str) -> bool:
     end = open_time + timedelta(seconds=TIMEFRAME_SECONDS[timeframe])
-    return end <= datetime.now(timezone.utc)
+    return end <= datetime.now(UTC)
 
 
 def upsert_candles(db: Session, pair_id: str, timeframe: str, ohlcv: list[list]) -> int:
     rows = []
     for entry in ohlcv:
         ts, o, h, low, c, v = entry[:6]
-        open_time = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+        open_time = datetime.fromtimestamp(ts / 1000, tz=UTC)
         rows.append(
             {
                 "trading_pair_id": pair_id,
@@ -214,6 +213,57 @@ def update_candles(db: Session, pair_limit: int | None = None) -> dict:
     return {"pairs": len(pairs), "timeframes_updated": updated, "errors": errors}
 
 
+def backfill_candles(
+    db: Session,
+    timeframe: str,
+    days: int,
+    pair_limit: int | None = None,
+    batch_size: int = 1000,
+) -> dict:
+    """Deep-pull historical candles, paging from `days` ago up to now.
+
+    Complements update_candles (which only fetches the trailing
+    candle_lookback_bars). Safe to re-run: upserts are idempotent.
+    """
+    if timeframe not in TIMEFRAME_SECONDS:
+        raise ValueError(f"unsupported timeframe: {timeframe}")
+    tf_ms = TIMEFRAME_SECONDS[timeframe] * 1000
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    since_ms = now_ms - days * 86_400_000
+
+    pairs = db.execute(
+        select(TradingPair)
+        .where(TradingPair.is_eligible.is_(True), TradingPair.quote_symbol == "USDT")
+        .order_by(TradingPair.last_scanned_at.asc().nullsfirst())
+        .limit(pair_limit or settings.candle_sync_pairs_limit)
+    ).scalars().all()
+    exchange = get_exchange()
+    upserted = 0
+    errors = 0
+    for pair in pairs:
+        cursor = since_ms
+        try:
+            while cursor < now_ms:
+                ohlcv = exchange.fetch_ohlcv(pair.symbol, timeframe, batch_size, since=cursor)
+                if not ohlcv:
+                    break
+                upserted += upsert_candles(db, str(pair.id), timeframe, ohlcv)
+                last_ts = ohlcv[-1][0]
+                if last_ts <= cursor:
+                    break
+                cursor = last_ts + tf_ms
+                if len(ohlcv) < batch_size:
+                    break
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("candle backfill failed %s %s", pair.symbol, timeframe)
+            errors += 1
+    summary = {"pairs": len(pairs), "timeframe": timeframe, "days": days, "candles": upserted, "errors": errors}
+    logger.info("candles backfilled: %s", summary)
+    return summary
+
+
 def snapshot_markets(db: Session) -> dict:
     pairs = db.execute(
         select(TradingPair).where(
@@ -224,7 +274,7 @@ def snapshot_markets(db: Session) -> dict:
         return {"snapshots": 0}
     exchange = get_exchange()
     tickers = exchange.fetch_tickers([p.symbol for p in pairs])
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     count = 0
     for pair in pairs:
         ticker = tickers.get(pair.symbol) or {}

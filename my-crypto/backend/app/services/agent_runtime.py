@@ -7,19 +7,24 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
     Account,
     AgentState,
+    AuditLog,
     DemoPosition,
     DemoTrade,
     ExitReason,
     PositionStatus,
+    RecommendationAction,
+    RecommendationStatus,
     RiskSettings,
+    RubricProfile,
     StrategyOptimization,
     StrategyParam,
+    StrategyWeights,
     TradeRecommendation,
     TradeReview,
 )
@@ -43,6 +48,14 @@ def set_state(db: Session, user_id, state: str) -> AgentState:
     if state not in VALID_STATES:
         raise ValueError(f"state must be one of {VALID_STATES}")
     row = get_state(db, user_id)
+    if row.state != state:
+        if state == "running":
+            # Manual resume = human override: kill-switch counters reset and
+            # only trades closed from now on are judged against them.
+            row.resumed_at = datetime.now(timezone.utc)
+            row.paused_reason = None
+        elif state == "paused":
+            row.paused_reason = row.paused_reason or "manually paused"
     row.state = state
     row.updated_at = datetime.now(timezone.utc)
     db.flush()
@@ -63,6 +76,503 @@ def get_trailing_pct(db: Session, user_id) -> Decimal:
     if settings_row is not None and settings_row.trailing_stop_pct is not None:
         return Decimal(str(settings_row.trailing_stop_pct))
     return Decimal("2")
+
+
+def get_strategy_weights(db: Session, user_id) -> tuple[dict, float | None]:
+    """Active rubric weights + optional confidence-threshold override for a user.
+
+    Returns (weights, min_confidence_trade_override). Falls back to
+    DEFAULT_WEIGHTS / None when nothing has been adopted or the stored
+    weights are malformed.
+    """
+    from app.agents.scoring import DEFAULT_WEIGHTS
+
+    row = db.scalar(select(StrategyWeights).where(StrategyWeights.user_id == user_id))
+    if row is None or not row.weights:
+        return dict(DEFAULT_WEIGHTS), None
+    try:
+        weights = {k: float(v) for k, v in dict(row.weights).items() if k in DEFAULT_WEIGHTS}
+    except (TypeError, ValueError):
+        return dict(DEFAULT_WEIGHTS), None
+    if len(weights) != len(DEFAULT_WEIGHTS) or abs(sum(weights.values()) - 1.0) > 0.05:
+        return dict(DEFAULT_WEIGHTS), None
+    threshold = float(row.min_confidence_trade) if row.min_confidence_trade else None
+    return weights, threshold
+
+
+def get_rubric_params(db: Session, user_id) -> dict:
+    """Active rule-params profile for a user (user-specific first, then global)."""
+    from app.agents.scoring import DEFAULT_RULE_PARAMS
+
+    row = db.scalar(
+        select(RubricProfile).where(RubricProfile.active.is_(True), RubricProfile.user_id == user_id)
+    )
+    if row is None:
+        row = db.scalar(
+            select(RubricProfile).where(
+                RubricProfile.active.is_(True), RubricProfile.user_id.is_(None)
+            )
+        )
+    if row is None or not row.rule_params:
+        return dict(DEFAULT_RULE_PARAMS)
+    return row.rule_params if all(k in DEFAULT_RULE_PARAMS for k in row.rule_params) else dict(DEFAULT_RULE_PARAMS)
+
+
+def shadow_compare(
+    db: Session,
+    user_id,
+    candidate_weights: dict,
+    candidate_threshold: float,
+) -> dict:
+    """Shadow-check a candidate against recent labeled recommendations.
+
+    Replays what the candidate WOULD have decided on the most recent recs
+    and refuses adoption if the candidate would have upgraded any rec whose
+    realized outcome was a stop_hit (i.e. buying a known loser).
+    """
+    from app.agents.schemas import DomainScores
+    from app.agents.scoring import DEFAULT_WEIGHTS, map_to_action
+
+    recs = (
+        db.execute(
+            select(TradeRecommendation)
+            .where(
+                TradeRecommendation.status == RecommendationStatus.expired,
+                TradeRecommendation.outcome.isnot(None),
+            )
+            .order_by(TradeRecommendation.created_at.desc())
+            .limit(30)
+        )
+        .scalars()
+        .all()
+    )
+    upgrades = 0
+    upgraded_losers = 0
+    for rec in recs:
+        scores = rec.scores or {}
+        domain = scores.get("domain")
+        if not domain:
+            continue
+        try:
+            weighted = sum(float(domain[d]) * w for d, w in candidate_weights.items())
+            action = map_to_action(
+                weighted,
+                DomainScores(**{**domain, "technical": float(domain.get("technical", 50))}),
+                {
+                    "min_confidence_watchlist": 60.0,
+                    "min_confidence_trade": float(candidate_threshold),
+                },
+            )
+        except Exception:
+            continue
+        stored_risk_on = rec.action in (RecommendationAction.buy, RecommendationAction.strong_buy)
+        candidate_risk_on = action in ("BUY", "STRONG_BUY")
+        if candidate_risk_on and not stored_risk_on:
+            upgrades += 1
+            if rec.outcome == "stop_hit":
+                upgraded_losers += 1
+    if upgraded_losers > 0:
+        return {
+            "allowed": False,
+            "reason": f"shadow: candidate would have upgraded {upgraded_losers} rec(s) that stopped out",
+            "upgrades": upgrades,
+        }
+    return {
+        "allowed": True,
+        "reason": f"shadow: {upgrades} upgrades, none on stopped-out recs",
+        "upgrades": upgrades,
+    }
+
+
+def maybe_adopt_rubric_weights(db: Session, user_id, timeframe: str = "4h") -> dict:
+    """Run the rubric optimizer and adopt its weights only on a sustained verdict.
+
+    A single "adopt" is never enough: the verdict must repeat
+    `rubric_adopt_required_streak` consecutive runs before the weights switch.
+    Every run is recorded in strategy_optimizations for audit/rollback.
+    """
+    import logging as _logging
+
+    from app.core.config import settings as app_settings
+    from app.services.backtest import optimize_rubrics
+
+    logger = _logging.getLogger(__name__)
+    try:
+        report = optimize_rubrics(db, timeframe=timeframe, limit_pairs=app_settings.candle_sync_pairs_limit)
+    except Exception as exc:
+        logger.exception("rubric optimization failed for user %s", user_id)
+        return {"adopted": False, "reason": f"optimizer failed: {exc}"}
+
+    verdict = str(report.get("recommendation") or "keep")
+    proposed_weights = report.get("proposed_weights")
+    proposed_threshold = report.get("proposed_threshold")
+    record = StrategyOptimization(
+        user_id=user_id,
+        applied=False,
+        reason=f"rubric optimizer verdict: {verdict}",
+        proposed_params={
+            "kind": "rubric",
+            "verdict": verdict,
+            "weights": proposed_weights,
+            "threshold": proposed_threshold,
+            "rule_params": report.get("proposed_rule_params"),
+            "timeframe": timeframe,
+        },
+        baseline_metrics={"oos_expectancy_baseline": report.get("oos_expectancy_baseline")},
+        candidate_metrics={"oos_expectancy_chosen": report.get("oos_expectancy_chosen")},
+    )
+    db.add(record)
+    db.flush()
+
+    if verdict != "adopt" or not proposed_weights:
+        return {"adopted": False, "reason": f"optimizer verdict: {verdict}"}
+
+    streak_rows = (
+        db.execute(
+            select(StrategyOptimization)
+            .where(
+                StrategyOptimization.user_id == user_id,
+                StrategyOptimization.proposed_params["kind"].astext == "rubric",
+            )
+            .order_by(StrategyOptimization.created_at.desc())
+            .limit(app_settings.rubric_adopt_required_streak)
+        )
+        .scalars()
+        .all()
+    )
+    if len(streak_rows) < app_settings.rubric_adopt_required_streak or any(
+        (r.proposed_params or {}).get("verdict") != "adopt" for r in streak_rows
+    ):
+        return {
+            "adopted": False,
+            "reason": (
+                f"adopt verdict {len([r for r in streak_rows if (r.proposed_params or {}).get('verdict') == 'adopt'])}"
+                f"/{app_settings.rubric_adopt_required_streak} consecutive runs — not switching yet"
+            ),
+        }
+
+    proposed_rule_params = streak_rows[0].proposed_params.get("rule_params")
+
+    # Capture the full current state so the adoption can be rolled back.
+    current_weights_row = db.scalar(select(StrategyWeights).where(StrategyWeights.user_id == user_id))
+    current_profile = db.scalar(
+        select(RubricProfile).where(RubricProfile.active.is_(True), RubricProfile.user_id == user_id)
+    )
+    previous_state = {
+        "weights": dict(current_weights_row.weights) if current_weights_row and current_weights_row.weights else None,
+        "min_confidence_trade": (
+            float(current_weights_row.min_confidence_trade)
+            if current_weights_row and current_weights_row.min_confidence_trade
+            else None
+        ),
+        "version": current_weights_row.version if current_weights_row else None,
+        "rule_params": dict(current_profile.rule_params) if current_profile and current_profile.rule_params else None,
+        "rule_profile_version": current_profile.version if current_profile else None,
+    }
+
+    # Shadow gate: never adopt a candidate that would have upgraded any
+    # labeled rec whose outcome was a stop_hit.
+    shadow = shadow_compare(db, user_id, proposed_weights, float(proposed_threshold or 70.0))
+    if not shadow["allowed"]:
+        return {"adopted": False, "reason": shadow["reason"]}
+
+    current = db.scalar(select(StrategyWeights).where(StrategyWeights.user_id == user_id))
+    if current is not None:
+        try:
+            same_weights = {k: round(float(v), 3) for k, v in dict(current.weights).items()} == {
+                k: round(float(v), 3) for k, v in dict(proposed_weights).items()
+            }
+        except (TypeError, ValueError):
+            same_weights = False
+        if same_weights:
+            return {"adopted": False, "reason": "identical weights already active"}
+
+    from app.agents.scoring import DEFAULT_WEIGHTS
+
+    cleaned = {k: float(v) for k, v in dict(proposed_weights).items() if k in DEFAULT_WEIGHTS}
+    if len(cleaned) != len(DEFAULT_WEIGHTS) or abs(sum(cleaned.values()) - 1.0) > 0.05:
+        return {"adopted": False, "reason": "proposed weights failed validation"}
+
+    if current is None:
+        current = StrategyWeights(user_id=user_id, weights=cleaned, version=1)
+        db.add(current)
+    else:
+        current.weights = cleaned
+        current.version += 1
+    if proposed_threshold:
+        try:
+            current.min_confidence_trade = Decimal(str(proposed_threshold))
+        except Exception:
+            pass
+    record.applied = True
+    record.reason += " — adopted"
+    record.proposed_params = {**record.proposed_params, "previous": previous_state}
+    db.flush()
+
+    # Adopt tuned rule params alongside the weights (shadow gate already passed).
+    adopted_rule_params = None
+    if proposed_rule_params:
+        try:
+            from app.agents.scoring import DEFAULT_RULE_PARAMS
+
+            cleaned_rule = {
+                k: proposed_rule_params[k]
+                for k in DEFAULT_RULE_PARAMS
+                if k in proposed_rule_params and proposed_rule_params[k] is not None
+            }
+            if len(cleaned_rule) == len(DEFAULT_RULE_PARAMS):
+                profile = db.scalar(
+                    select(RubricProfile).where(RubricProfile.active.is_(True), RubricProfile.user_id == user_id)
+                )
+                if profile is None:
+                    profile = RubricProfile(
+                        user_id=user_id, rule_params=cleaned_rule, version=1, active=True
+                    )
+                    db.add(profile)
+                else:
+                    profile.rule_params = cleaned_rule
+                    profile.version += 1
+                adopted_rule_params = cleaned_rule
+        except Exception:
+            logger.exception("rubric profile adoption failed for user %s", user_id)
+    db.flush()
+    db.add(
+        AuditLog(
+            user_id=user_id,
+            action="evolution.adoption_applied",
+            entity_type="strategy_weights",
+            entity_id=str(current.id),
+            details={
+                "weights": cleaned,
+                "min_confidence_trade": proposed_threshold,
+                "rule_params": adopted_rule_params,
+                "version": current.version,
+            },
+        )
+    )
+    return {
+        "adopted": True,
+        "reason": f"adopted weights v{current.version} after {app_settings.rubric_adopt_required_streak} consecutive adopt verdicts",
+        "weights": cleaned,
+        "rule_params": adopted_rule_params,
+    }
+
+
+def review_adoption_health(db: Session, user_id) -> dict:
+    """Post-adoption regression monitor: daily expectancy vs pre-adoption baseline.
+
+    Compares the average net_pnl of agent trades closed AFTER the last adoption
+    with the average before it. Two consecutive degrading reviews auto-rollback
+    the adoption (the reversal is recorded, never silent).
+    """
+    record = (
+        db.execute(
+            select(StrategyOptimization)
+            .where(
+                StrategyOptimization.user_id == user_id,
+                StrategyOptimization.applied.is_(True),
+            )
+            .order_by(StrategyOptimization.created_at.desc())
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+    if record is None:
+        return {"degraded": False, "reason": "no adoption to review"}
+
+    adopted_at = record.created_at
+    if adopted_at.tzinfo is None:
+        adopted_at = adopted_at.replace(tzinfo=timezone.utc)
+
+    def _avg_pnl(after: bool) -> Decimal | None:
+        q = select(DemoTrade.net_pnl).where(DemoTrade.taken_by == "agent")
+        q = q.where(DemoTrade.closed_at >= adopted_at) if after else q.where(DemoTrade.closed_at < adopted_at)
+        pnls = db.execute(q).scalars().all()
+        if not pnls:
+            return None
+        return sum((Decimal(str(p)) for p in pnls), ZERO) / Decimal(len(pnls))
+
+    avg_after = _avg_pnl(after=True)
+    avg_before = _avg_pnl(after=False)
+    if avg_after is None:
+        return {
+            "degraded": False,
+            "reason": "no closed agent trades since the adoption yet — nothing to judge",
+            "avg_pnl_after": None,
+            "avg_pnl_before": avg_before,
+        }
+
+    prior = (
+        db.execute(
+            select(StrategyOptimization)
+            .where(
+                StrategyOptimization.user_id == user_id,
+                StrategyOptimization.proposed_params["kind"].astext == "adoption_review",
+            )
+            .order_by(StrategyOptimization.created_at.desc())
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+    prior_was_degraded = bool(prior and (prior.proposed_params or {}).get("degraded") is True)
+
+    degraded = avg_after < (avg_before if avg_before is not None else avg_after)
+    review = StrategyOptimization(
+        user_id=user_id,
+        applied=False,
+        reason=(
+            f"adoption health review: avg pnl after adoption {avg_after:.4f} vs before {avg_before} — "
+            + ("DEGRADED" if degraded else "healthy")
+        ),
+        proposed_params={
+            "kind": "adoption_review",
+            "degraded": degraded,
+            "avg_pnl_after": float(avg_after),
+            "avg_pnl_before": float(avg_before) if avg_before is not None else None,
+        },
+        baseline_metrics={},
+        candidate_metrics={},
+    )
+    db.add(review)
+
+    result: dict = {
+        "degraded": degraded,
+        "avg_pnl_after": float(avg_after),
+        "avg_pnl_before": float(avg_before) if avg_before is not None else None,
+        "reason": review.reason,
+    }
+    if degraded and prior_was_degraded:
+        rolled = rollback_last_adoption(db, user_id)
+        result["auto_rolled_back"] = rolled.get("rolled_back", False)
+        result["reason"] += " — 2 consecutive degrading reviews, adoption auto-rolled back"
+        logger.warning("adoption auto-rolled back for user %s: %s", user_id, result["reason"])
+    db.commit()
+    return result
+
+
+def rollback_last_adoption(db: Session, user_id) -> dict:
+    """Restore the pre-adoption weights/rule-params recorded on the last applied rubric change."""
+    record = (
+        db.execute(
+            select(StrategyOptimization)
+            .where(
+                StrategyOptimization.user_id == user_id,
+                StrategyOptimization.applied.is_(True),
+                StrategyOptimization.proposed_params["kind"].astext == "rubric",
+            )
+            .order_by(StrategyOptimization.created_at.desc())
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+    if record is None:
+        return {"rolled_back": False, "reason": "no applied rubric adoption to roll back"}
+
+    previous = (record.proposed_params or {}).get("previous") or {}
+    weights_row = db.scalar(select(StrategyWeights).where(StrategyWeights.user_id == user_id))
+    if previous.get("weights") and weights_row is not None:
+        weights_row.weights = previous["weights"]
+        if previous.get("min_confidence_trade") is not None:
+            weights_row.min_confidence_trade = Decimal(str(previous["min_confidence_trade"]))
+        if previous.get("version") is not None:
+            weights_row.version = previous["version"]
+    elif weights_row is not None:
+        db.delete(weights_row)
+
+    profile = db.scalar(
+        select(RubricProfile).where(RubricProfile.active.is_(True), RubricProfile.user_id == user_id)
+    )
+    if previous.get("rule_params") and profile is not None:
+        profile.rule_params = previous["rule_params"]
+        if previous.get("rule_profile_version") is not None:
+            profile.version = previous["rule_profile_version"]
+    elif profile is not None:
+        db.delete(profile)
+
+    record.applied = False
+    record.reason += " — ROLLED BACK (previous state restored)"
+    db.add(
+        AuditLog(
+            user_id=user_id,
+            action="evolution.rollback",
+            entity_type="strategy_optimizations",
+            entity_id=str(record.id),
+            details={"restored_weights": previous.get("weights"), "restored_rule_params": previous.get("rule_params")},
+        )
+    )
+    db.commit()
+    return {
+        "rolled_back": True,
+        "reason": record.reason,
+        "restored_weights": previous.get("weights"),
+        "restored_rule_params": previous.get("rule_params"),
+    }
+
+
+def kill_switch_check(db: Session, account: Account) -> str | None:
+    """Autonomous-trading circuit breaker.
+
+    Triggers on (a) realized daily loss beyond `daily_loss_limit_pct` of the
+    account's initial balance, or (b) `circuit_breaker_loss_streak`
+    consecutive losing agent trades. When triggered the agent state is set
+    to paused (manual resume required) and the reason is returned.
+
+    A manual resume is a human override: trades closed before the most recent
+    `resumed_at` timestamp are excluded from both checks, so resuming cannot
+    instantly re-trigger on the same pre-pause losses. The protection then
+    judges only trades closed since the resume.
+    """
+    from app.core.config import settings
+
+    state = get_state(db, account.user_id)
+    resumed_at = state.resumed_at
+
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=1)
+    pnl_query = select(DemoTrade.net_pnl).where(
+        DemoTrade.account_id == account.id, DemoTrade.closed_at >= since
+    )
+    if resumed_at is not None:
+        pnl_query = pnl_query.where(DemoTrade.closed_at >= resumed_at)
+    pnls = db.execute(pnl_query.order_by(DemoTrade.closed_at.asc())).scalars().all()
+    day_pnl = sum((Decimal(str(v)) for v in pnls), ZERO)
+    limit = Decimal(str(account.initial_balance)) * Decimal(str(settings.daily_loss_limit_pct)) / Decimal(100)
+    if limit > 0 and day_pnl <= -limit:
+        reason = f"daily loss limit hit: {day_pnl} <= -{limit} (limit {settings.daily_loss_limit_pct}% of initial balance)"
+        _pause_agent(db, account.user_id, reason)
+        return reason
+
+    streak = settings.circuit_breaker_loss_streak
+    if streak > 0:
+        streak_query = select(DemoTrade.net_pnl).where(
+            DemoTrade.account_id == account.id, DemoTrade.taken_by == "agent"
+        )
+        if resumed_at is not None:
+            streak_query = streak_query.where(DemoTrade.closed_at >= resumed_at)
+        recent = (
+            db.execute(streak_query.order_by(DemoTrade.closed_at.desc()).limit(streak))
+            .scalars()
+            .all()
+        )
+        if len(recent) == streak and all(Decimal(str(v)) < 0 for v in recent):
+            reason = f"circuit breaker: {streak} consecutive losing agent trades"
+            _pause_agent(db, account.user_id, reason)
+            return reason
+    return None
+
+
+def _pause_agent(db: Session, user_id, reason: str) -> None:
+    state = get_state(db, user_id)
+    if state.state != "paused":
+        state.state = "paused"
+        state.paused_reason = reason
+        state.updated_at = datetime.now(timezone.utc)
+        db.add(state)
+        db.commit()
+        logger.warning("agent paused for user %s: %s", user_id, reason)
 
 
 def apply_signal_exits(db: Session, decisions: list[dict]) -> list[dict]:
@@ -194,6 +704,15 @@ def review_trade(db: Session, trade: DemoTrade) -> TradeReview | None:
     )
     db.add(review)
     db.flush()
+
+    # Feed the agent's own memory so future cycles can weigh this lesson.
+    try:
+        from app.services.agent_memory import record_trade_lesson
+
+        record_trade_lesson(db, trade, rec, lesson)
+    except Exception:
+        logger.exception("agent memory write failed for trade %s", trade.id)
+
     return review
 
 
@@ -312,6 +831,75 @@ def run_optimization(db: Session, user_id) -> dict:
             "proposed_params": {},
         }
 
+    from app.core.config import settings as app_settings
+
+    # Kill-switch pause blocks evolution until a human resumes the agent.
+    state = get_state(db, user_id)
+    if state.state != "running":
+        return {
+            "applied": False,
+            "reason": f"agent state is '{state.state}' — optimization blocked until resumed",
+            "baseline_metrics": {},
+            "candidate_metrics": {},
+            "proposed_params": {},
+        }
+
+    # Change budget: at most N applied changes per week, plus a cooldown
+    # between consecutive applied changes.
+    week_ago = datetime.now(timezone.utc) - timedelta(days=7)
+    applied_recent = int(
+        db.scalar(
+            select(func.count())
+            .select_from(StrategyOptimization)
+            .where(
+                StrategyOptimization.user_id == user_id,
+                StrategyOptimization.applied.is_(True),
+                StrategyOptimization.created_at >= week_ago,
+            )
+        )
+        or 0
+    )
+    if applied_recent >= app_settings.max_param_changes_per_week:
+        return {
+            "applied": False,
+            "reason": (
+                f"change budget exhausted: {applied_recent}/{app_settings.max_param_changes_per_week} "
+                "applied changes in the last 7 days"
+            ),
+            "baseline_metrics": {},
+            "candidate_metrics": {},
+            "proposed_params": {},
+        }
+    last_applied = (
+        db.execute(
+            select(StrategyOptimization)
+            .where(
+                StrategyOptimization.user_id == user_id,
+                StrategyOptimization.applied.is_(True),
+            )
+            .order_by(StrategyOptimization.created_at.desc())
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+    if last_applied is not None:
+        created = last_applied.created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        age_minutes = (datetime.now(timezone.utc) - created).total_seconds() / 60
+        if age_minutes < app_settings.optimization_cooldown_minutes:
+            return {
+                "applied": False,
+                "reason": (
+                    f"cooldown active: last applied change {age_minutes:.0f}m ago "
+                    f"(< {app_settings.optimization_cooldown_minutes}m)"
+                ),
+                "baseline_metrics": {},
+                "candidate_metrics": {},
+                "proposed_params": {},
+            }
+
     baseline = _metrics(trades)
     split = int(len(trades) * 0.8)
     oos_trades = trades[split:]
@@ -367,6 +955,15 @@ def run_optimization(db: Session, user_id) -> dict:
                 settings_row.trailing_stop_pct = Decimal(str(proposed_value))
             if field == "min_risk_reward_ratio":
                 settings_row.min_risk_reward_ratio = Decimal(str(proposed_value))
+        db.add(
+            AuditLog(
+                user_id=user_id,
+                action="evolution.param_applied",
+                entity_type="strategy_params",
+                entity_id=str(params.id),
+                details={"field": field, "value": proposed_value, "version": params.version},
+            )
+        )
         db.commit()
 
     record = StrategyOptimization(
@@ -381,12 +978,16 @@ def run_optimization(db: Session, user_id) -> dict:
     )
     db.add(record)
     db.commit()
+
+    rubric = maybe_adopt_rubric_weights(db, user_id)
+
     return {
         "applied": applied,
         "reason": record.reason,
         "baseline_metrics": baseline,
         "candidate_metrics": candidate_metrics,
         "proposed_params": record.proposed_params,
+        "rubric_adoption": rubric,
     }
 
 

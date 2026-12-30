@@ -4,7 +4,7 @@ import logging
 from datetime import UTC, datetime, timezone
 from decimal import ROUND_DOWN, Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_redis
@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 
 ZERO = Decimal(0)
 DUST = Decimal("0.00000001")
+_MIN_ORDER_QUOTE = Decimal(5)
+HUNDRED = Decimal(100)
 
 
 def _dec(value) -> Decimal:
@@ -158,7 +160,9 @@ def place_order(
             account.locked_balance = _dec(account.locked_balance) + total_needed
     else:
         position = _open_position(db, account.id, pair.id)
-        if position is None or _dec(position.quantity_base) < quantity_base - DUST:
+        if position is None:
+            raise ValueError("No open position to sell")
+        if _dec(position.quantity_base) < quantity_base - DUST:
             raise ValueError("Insufficient position quantity to sell")
 
     order = DemoOrder(
@@ -206,6 +210,10 @@ def _fill_market_order(db: Session, account: Account, order: DemoOrder, price: D
         _apply_buy_to_position(db, account, order, fill_price, fee)
     else:
         position = _open_position(db, account.id, order.trading_pair_id)
+        if position is None:
+            order.status = OrderStatus.rejected
+            db.flush()
+            raise ValueError("No open position to sell")
         fill_price = _q(price * (1 - slippage_rate))
         sell_qty = min(_dec(order.quantity_base), _dec(position.quantity_base))
         proceeds = _q(sell_qty * fill_price)
@@ -442,6 +450,7 @@ def monitor_positions(db: Session) -> dict:
                 order.filled_quantity_base = _dec(order.quantity_base)
                 order.quote_amount = quote_cost
                 order.fee = fee
+                order.slippage_bps = (slippage_rate * 10000).quantize(Decimal("0.01"))
                 order.status = OrderStatus.filled
                 order.filled_at = datetime.now(UTC)
                 _apply_buy_to_position(db, account, order, fill_price, fee)
@@ -461,6 +470,7 @@ def monitor_positions(db: Session) -> dict:
                 order.filled_quantity_base = sell_qty
                 order.quote_amount = proceeds
                 order.fee = fee
+                order.slippage_bps = (slippage_rate * 10000).quantize(Decimal("0.01"))
                 order.status = OrderStatus.filled
                 order.filled_at = datetime.now(UTC)
                 trade = DemoTrade(
@@ -479,8 +489,21 @@ def monitor_positions(db: Session) -> dict:
                     exit_reason=ExitReason.signal_exit,
                     opened_at=position.opened_at,
                     closed_at=datetime.now(UTC),
+                    taken_by=order.taken_by,
                 )
+                rate = fx.get_usd_inr_rate_safe()
+                if rate is not None:
+                    trade.fx_rate_usd_inr = Decimal(str(rate["rate"])).quantize(Decimal("0.0001"))
+                    trade.net_pnl_inr = (net_pnl * trade.fx_rate_usd_inr).quantize(Decimal("0.00000001"))
                 db.add(trade)
+                db.flush()
+                if trade.taken_by == "agent":
+                    try:
+                        from app.services.agent_runtime import review_trade
+
+                        review_trade(db, trade)
+                    except Exception:
+                        logger.exception("trade review generation failed for %s", trade.id)
                 position.realized_pnl = _dec(position.realized_pnl) + net_pnl
                 remaining = _dec(position.quantity_base) - sell_qty
                 if remaining <= DUST:
@@ -546,6 +569,10 @@ def portfolio_valuation(db: Session, account: Account) -> dict:
             }
         )
     total_value = _dec(account.current_balance) + positions_value
+    realized_rows = db.execute(
+        select(DemoTrade.net_pnl).where(DemoTrade.account_id == account.id)
+    ).scalars().all()
+    realized_cumulative = sum((_dec(v) for v in realized_rows), ZERO)
     return {
         "account_id": str(account.id),
         "account_type": str(account.account_type),
@@ -553,7 +580,7 @@ def portfolio_valuation(db: Session, account: Account) -> dict:
         "positions_value": positions_value,
         "total_value": total_value,
         "unrealized_pnl": unrealized_pnl,
-        "realized_pnl_cumulative": _dec(account.initial_balance) and total_value - _dec(account.initial_balance),
+        "realized_pnl_cumulative": realized_cumulative,
         "open_positions": details,
     }
 
@@ -571,20 +598,200 @@ def execute_recommendation(db: Session, account: Account, user_id, recommendatio
         raise ValueError("Recommendation has expired")
     if rec.position_size_quote is None or rec.position_size_quote <= 0:
         raise ValueError("Recommendation has no position size")
-    rec.status = RecommendationStatus_executed()
-    return place_order(
+
+    # Downscale the planned size to what the executing account can actually
+    # afford (planned size was computed against equity at signal time, which
+    # may belong to a different account or a richer balance) and to the room
+    # left under the exposure cap.
+    quote_amount = _dec(rec.position_size_quote)
+    fee_rate, slippage_rate = get_fee_and_slippage(db, account)
+    available = _dec(account.current_balance)
+    affordable_quote = _q(
+        available / ((_dec("1") + slippage_rate) * (_dec("1") + fee_rate)) * _dec("0.999")
+    )
+    min_quote = _dec(pair_min_notional(db, rec.trading_pair_id))
+    exposure_room_quote = _q(_exposure_room(db, account) / (_dec("1") + slippage_rate))
+    risk_room_quote = _risk_room_quote(db, account, rec)
+    if affordable_quote < min_quote:
+        raise ValueError(
+            f"Balance too small for a minimum order: need >= {min_quote}, have {available}"
+        )
+    caps = {"affordable": affordable_quote, "exposure": exposure_room_quote}
+    if risk_room_quote is not None:
+        caps["open risk"] = risk_room_quote
+    binding = min(caps, key=caps.get)
+    if caps[binding] < min_quote:
+        raise ValueError(
+            f"{binding} cap leaves only {caps[binding]} free — below the {min_quote} "
+            "minimum; waiting for open positions to close"
+        )
+    quote_amount = _q(min(quote_amount, *caps.values()))
+
+    rejection = _execution_risk_rejection(db, account, rec, quote_amount)
+    if rejection:
+        raise ValueError(rejection)
+
+    order = place_order(
         db,
         account,
         user_id,
         pair_id=rec.trading_pair_id,
         side="buy",
         order_type="market",
-        quote_amount=_dec(rec.position_size_quote),
+        quote_amount=quote_amount,
         stop_loss=rec.stop_loss,
         take_profit=rec.target_1,
         recommendation_id=rec.id,
         taken_by=taken_by,
     )
+    # Mark executed only after the order filled successfully, so failed
+    # executions stay visible to retry and outcome labeling.
+    rec.status = RecommendationStatus_executed()
+    return order
+
+
+def pair_min_notional(db: Session, pair_id) -> Decimal:
+    pair = db.get(TradingPair, pair_id)
+    if pair is not None and pair.min_notional is not None:
+        return _dec(pair.min_notional)
+    return _MIN_ORDER_QUOTE
+
+
+def _exposure_room(db: Session, account: Account) -> Decimal | None:
+    """Quote room left under the max-exposure cap, or None when no cap applies."""
+    from app.agents.risk import get_risk_settings
+
+    settings_row = get_risk_settings(db, account.user_id)
+    open_positions = (
+        db.execute(
+            select(DemoPosition).where(
+                DemoPosition.account_id == account.id,
+                DemoPosition.status == PositionStatus.open,
+            )
+        )
+        .scalars()
+        .all()
+    )
+    position_value = sum(
+        (_dec(p.quantity_base) * _dec(p.avg_entry_price) for p in open_positions), ZERO
+    )
+    equity = _dec(account.current_balance) + position_value
+    if equity <= 0:
+        return ZERO
+    max_deployed = equity * settings_row.max_portfolio_exposure_pct / HUNDRED
+    return max(ZERO, max_deployed - position_value)
+
+
+def _risk_room_quote(db: Session, account: Account, rec) -> Decimal | None:
+    """Max quote sized so the new trade's open risk stays under max_open_risk_pct."""
+    from app.agents.risk import get_risk_settings
+
+    if not rec.stop_loss:
+        return None
+    settings_row = get_risk_settings(db, account.user_id)
+    open_positions = (
+        db.execute(
+            select(DemoPosition).where(
+                DemoPosition.account_id == account.id,
+                DemoPosition.status == PositionStatus.open,
+            )
+        )
+        .scalars()
+        .all()
+    )
+    position_value = sum(
+        (_dec(p.quantity_base) * _dec(p.avg_entry_price) for p in open_positions), ZERO
+    )
+    equity = _dec(account.current_balance) + position_value
+    if equity <= 0:
+        return ZERO
+    current_risk = sum(
+        (
+            (_dec(p.avg_entry_price) - _dec(p.stop_loss)) * _dec(p.quantity_base)
+            for p in open_positions
+            if p.stop_loss and _dec(p.avg_entry_price) > _dec(p.stop_loss)
+        ),
+        ZERO,
+    )
+    budget = equity * settings_row.max_open_risk_pct / HUNDRED - current_risk
+    if budget <= 0:
+        return ZERO
+    price = get_latest_price(db, rec.trading_pair_id)
+    entry = _dec(price) if price else _dec(rec.entry_price or 0)
+    per_unit = entry - _dec(rec.stop_loss)
+    if entry <= 0 or per_unit <= 0:
+        return None
+    return _q(budget / (per_unit / entry))
+
+
+def _execution_risk_rejection(db: Session, account: Account, rec, quote_amount: Decimal) -> str | None:
+    """Re-verify the risk limits against the actual executing account at order time.
+
+    Signal-time planning may run against a different account; without this gate
+    auto-execution would stack into the same symbol and deploy cash down to dust.
+    """
+    from app.agents.risk import get_risk_settings
+
+    settings_row = get_risk_settings(db, account.user_id)
+    open_positions = (
+        db.execute(
+            select(DemoPosition).where(
+                DemoPosition.account_id == account.id,
+                DemoPosition.status == PositionStatus.open,
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for position in open_positions:
+        if position.trading_pair_id == rec.trading_pair_id:
+            return f"open position already exists for {position.symbol} — waiting for it to close before adding"
+
+    position_value = sum(
+        (_dec(p.quantity_base) * _dec(p.avg_entry_price) for p in open_positions), ZERO
+    )
+    equity = _dec(account.current_balance) + position_value
+    if equity > 0:
+        exposure_after = (position_value + quote_amount) / equity * HUNDRED
+        if exposure_after > settings_row.max_portfolio_exposure_pct:
+            return (
+                f"exposure {exposure_after:.1f}% would exceed max "
+                f"{settings_row.max_portfolio_exposure_pct}% — waiting for open positions to close"
+            )
+        open_risk = sum(
+            (
+                (_dec(p.avg_entry_price) - _dec(p.stop_loss)) * _dec(p.quantity_base)
+                for p in open_positions
+                if p.stop_loss and _dec(p.avg_entry_price) > _dec(p.stop_loss)
+            ),
+            ZERO,
+        )
+        if rec.stop_loss:
+            price = get_latest_price(db, rec.trading_pair_id)
+            entry = _dec(price) if price else _dec(rec.entry_price or 0)
+            per_unit = entry - _dec(rec.stop_loss)
+            if per_unit > 0 and entry > 0:
+                open_risk += per_unit * (quote_amount / entry)
+        open_risk_pct = open_risk / equity * HUNDRED
+        if open_risk_pct > settings_row.max_open_risk_pct:
+            return f"open risk {open_risk_pct:.2f}% would exceed max {settings_row.max_open_risk_pct}%"
+
+    day_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    today_trades = int(
+        db.scalar(
+            select(func.count())
+            .select_from(DemoOrder)
+            .where(
+                DemoOrder.account_id == account.id,
+                DemoOrder.created_at >= day_start,
+                DemoOrder.status == OrderStatus.filled,
+            )
+        )
+        or 0
+    )
+    if today_trades >= settings_row.max_daily_trades:
+        return f"daily trade limit reached ({today_trades}/{settings_row.max_daily_trades})"
+    return None
 
 
 def RecommendationStatus_executed():
@@ -659,9 +866,42 @@ def execute_actionable_recommendations(db: Session) -> list[dict]:
             for r in recs
         ]
     for account in accounts:
-        from app.services.agent_runtime import get_state
+        from app.services.agent_runtime import get_state, kill_switch_check
 
-        if get_state(db, account.user_id).state != "running":
+        state_row = get_state(db, account.user_id)
+        if state_row.state != "running":
+            for rec in recs:
+                executed.append(
+                    {
+                        "symbol": rec.pair_symbol,
+                        "action": str(rec.action.value),
+                        "order_id": None,
+                        "status": "skipped",
+                        "filled_price": None,
+                        "quantity_base": None,
+                        "user_id": str(account.user_id),
+                        "error": (
+                            f"agent is paused ({state_row.paused_reason or 'manually paused'}) — "
+                            "resume the agent to allow new trades"
+                        ),
+                    }
+                )
+            continue
+        blocked = kill_switch_check(db, account)
+        if blocked:
+            for rec in recs:
+                executed.append(
+                    {
+                        "symbol": rec.pair_symbol,
+                        "action": str(rec.action.value),
+                        "order_id": None,
+                        "status": "skipped",
+                        "filled_price": None,
+                        "quantity_base": None,
+                        "user_id": str(account.user_id),
+                        "error": f"kill-switch: {blocked}",
+                    }
+                )
             continue
         for rec in recs:
             try:
@@ -674,11 +914,12 @@ def execute_actionable_recommendations(db: Session) -> list[dict]:
                         "status": str(order.status.value),
                         "filled_price": str(order.filled_price) if order.filled_price else None,
                         "quantity_base": str(order.quantity_base),
+                        "user_id": str(account.user_id),
                         "error": None,
                     }
                 )
             except ValueError as exc:
-                executed.append({"symbol": rec.pair_symbol, "action": str(rec.action.value), "order_id": None, "status": "skipped", "filled_price": None, "quantity_base": None, "error": str(exc)})
+                executed.append({"symbol": rec.pair_symbol, "action": str(rec.action.value), "order_id": None, "status": "skipped", "filled_price": None, "quantity_base": None, "user_id": str(account.user_id), "error": str(exc)})
     db.commit()
     return executed
     from app.db.models import RecommendationStatus

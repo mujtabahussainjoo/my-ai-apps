@@ -134,7 +134,7 @@ class TestSyncEndpoint:
         resp = client.post("/api/v1/markets/sync")
         assert resp.status_code == 401
 
-    def test_sync_inline_fallback(self, client, auth_headers, db, clean_market_tables, monkeypatch):
+    def test_sync_inline_fallback(self, clean_market_tables, client, auth_headers, db, monkeypatch):
         class FakeTask:
             def delay(self):
                 raise RuntimeError("no broker")

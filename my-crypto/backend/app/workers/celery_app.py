@@ -1,6 +1,7 @@
 import logging
 
 from celery import Celery
+from celery.schedules import crontab
 
 from app.core.config import settings
 
@@ -52,6 +53,10 @@ celery_app.conf.update(
             "task": "trading.monitor_demo",
             "schedule": 60,
         },
+        "sync-live-orders": {
+            "task": "trading.sync_live_orders",
+            "schedule": 60,
+        },
         "trailing-stops": {
             "task": "agents.trailing_stops",
             "schedule": 60,
@@ -59,6 +64,18 @@ celery_app.conf.update(
         "strategy-optimization": {
             "task": "agents.optimize",
             "schedule": 6 * 3600,
+        },
+        "nightly-evolution": {
+            "task": "agents.nightly_evolution",
+            "schedule": 24 * 3600,
+        },
+        "nightly-evolution-0200": {
+            "task": "agents.nightly_evolution",
+            "schedule": crontab(hour=2, minute=0),
+        },
+        "adoption-health-review": {
+            "task": "agents.shadow_review",
+            "schedule": crontab(hour=3, minute=0),
         },
         "portfolio-snapshots": {
             "task": "trading.portfolio_snapshots",

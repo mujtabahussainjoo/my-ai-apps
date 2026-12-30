@@ -40,7 +40,7 @@ class TestAppViews:
         )
         assert resp.status_code == 400
 
-    def test_recommendations_list_and_detail(self, client, auth_headers, db, clean_market_tables):
+    def test_recommendations_list_and_detail(self, clean_market_tables, client, auth_headers, db):
         from datetime import datetime, timezone
 
         from app.db.models import AgentRun, Cryptocurrency, TradingPair
@@ -90,7 +90,7 @@ class TestAppViews:
         assert resp.status_code == 200
         assert resp.json() == []
 
-    def test_agent_runs_list(self, client, auth_headers, db, clean_market_tables):
+    def test_agent_runs_list(self, clean_market_tables, client, auth_headers, db):
         from app.db.models import AgentRun
 
         db.add(AgentRun(run_type="analysis", trigger="schedule"))

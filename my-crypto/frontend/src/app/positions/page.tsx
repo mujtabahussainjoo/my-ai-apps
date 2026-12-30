@@ -2,7 +2,7 @@
 
 import useSWR from "swr";
 import { api } from "@/lib/api";
-import { Card, Empty, PageHeader, Spinner, Table, fmtPrice } from "@/components/ui";
+import { Card, Empty, Money, PageHeader, Spinner, Table, fmt, fmtPrice } from "@/components/ui";
 import type { Position } from "@/lib/types";
 
 export default function PositionsPage() {
@@ -19,18 +19,26 @@ export default function PositionsPage() {
           ) : !open || open.length === 0 ? (
             <Empty message="No open positions" />
           ) : (
-            <Table head={["Symbol", "Qty", "Avg entry", "Stop loss", "Take profit", "Realized", "Opened"]}>
-              {open.map((p) => (
+            <Table head={["Symbol", "Qty", "Avg entry", "Mark", "Value", "Unrl P&L", "Stop loss", "Take profit", "Realized", "Opened"]}>
+              {open.map((p) => {
+                const unrl = p.unrealized_pnl !== null ? parseFloat(p.unrealized_pnl) : null;
+                return (
                 <tr key={p.id} className="border-b border-[#1a2231]">
                   <td className="px-3 py-2 font-medium">{p.symbol}</td>
                   <td className="px-3 py-2">{p.quantity_base}</td>
                   <td className="px-3 py-2">{fmtPrice(p.avg_entry_price)}</td>
+                  <td className="px-3 py-2">{p.mark_price ? fmtPrice(p.mark_price) : "-"}</td>
+                  <td className="px-3 py-2">{p.value ? <Money value={p.value} compact /> : "-"}</td>
+                  <td className={`px-3 py-2 font-medium ${unrl !== null && unrl >= 0 ? "text-green-500" : "text-red-500"}`}>
+                    {unrl !== null ? <Money value={unrl} compact /> : "-"}
+                  </td>
                   <td className="px-3 py-2 text-red-400">{p.stop_loss ? fmtPrice(p.stop_loss) : "-"}</td>
                   <td className="px-3 py-2 text-green-500">{p.take_profit ? fmtPrice(p.take_profit) : "-"}</td>
-                  <td className="px-3 py-2">{p.realized_pnl}</td>
+                  <td className="px-3 py-2"><Money value={p.realized_pnl} compact /></td>
                   <td className="px-3 py-2 text-xs">{new Date(p.opened_at).toLocaleString()}</td>
                 </tr>
-              ))}
+                );
+              })}
             </Table>
           )}
         </Card>
@@ -47,7 +55,9 @@ export default function PositionsPage() {
                   <td className="px-3 py-2">{p.quantity_base}</td>
                   <td className="px-3 py-2">{fmtPrice(p.avg_entry_price)}</td>
                   <td className="px-3 py-2 text-xs">{p.closed_at ? new Date(p.closed_at).toLocaleString() : "-"}</td>
-                  <td className={`px-3 py-2 ${parseFloat(p.realized_pnl) >= 0 ? "text-green-500" : "text-red-500"}`}>{p.realized_pnl}</td>
+                  <td className={`px-3 py-2 font-medium ${parseFloat(p.realized_pnl) >= 0 ? "text-green-500" : "text-red-500"}`}>
+                    <Money value={p.realized_pnl} compact />
+                  </td>
                 </tr>
               ))}
             </Table>

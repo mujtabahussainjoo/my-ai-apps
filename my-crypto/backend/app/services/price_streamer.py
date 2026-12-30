@@ -49,6 +49,10 @@ async def stream() -> None:
         return
 
     redis = get_redis()
+    # TTL on every price key: if a symbol's feed stops ticking, the stale
+    # cache expires and readers fall back to the freshest DB snapshot
+    # instead of trading against a dead price.
+    price_ttl = max(settings.market_cache_ttl_seconds * 2, 120)
     latest: dict[str, dict] = {}
     lock = asyncio.Lock()
 
@@ -65,11 +69,11 @@ async def stream() -> None:
                     pair_id = pair_ids.get(symbol)
                     if not pair_id:
                         continue
-                    redis.set(f"price:{pair_id}", str(last))
+                    redis.set(f"price:{pair_id}", str(last), ex=price_ttl)
                     if ticker.get("bid"):
-                        redis.set(f"bid:{pair_id}", str(ticker["bid"]))
+                        redis.set(f"bid:{pair_id}", str(ticker["bid"]), ex=price_ttl)
                     if ticker.get("ask"):
-                        redis.set(f"ask:{pair_id}", str(ticker["ask"]))
+                        redis.set(f"ask:{pair_id}", str(ticker["ask"]), ex=price_ttl)
             except Exception as exc:
                 logger.warning("ticker stream error (%s) — reconnecting in 5s", exc)
                 try:

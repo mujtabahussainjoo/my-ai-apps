@@ -59,6 +59,13 @@ class Settings(BaseSettings):
     live_trade_confirmation_required: bool = True
     live_max_order_usdt: float = 500.0
 
+    daily_loss_limit_pct: float = 3.0
+    circuit_breaker_loss_streak: int = 5
+
+    max_param_changes_per_week: int = 3
+    optimization_cooldown_minutes: int = 240
+    rubric_adopt_required_streak: int = 2
+
     live_qual_min_trades: int = 100
     live_qual_min_days: int = 30
     live_qual_min_win_rate: float = 55.0

@@ -45,9 +45,9 @@ export default function OverviewPage() {
         />
         <Stat
           label="Unrealized P&L"
-          value={<Money value={demoPerf?.unrealized_pnl ?? 0} />}
-          tone={parseFloat(demoPerf?.unrealized_pnl ?? "0") >= 0 ? "green" : "red"}
-          sub={`${demoPerf ? demoVal?.open_positions.length : 0} open positions`}
+          value={<Money value={demoVal?.unrealized_pnl ?? 0} />}
+          tone={parseFloat(demoVal?.unrealized_pnl ?? "0") >= 0 ? "green" : "red"}
+          sub={`${demoVal ? demoVal.open_positions.length : 0} open positions`}
         />
         <Stat label="Win rate" value={`${fmt(demoPerf?.win_rate ?? 0, 1)}%`} sub={`${demoPerf?.trades_count ?? 0} closed trades`} />
         <Stat label="Max drawdown" value={`${fmt(demoPerf?.max_drawdown_pct ?? 0, 2)}%`} tone="red" />

@@ -80,6 +80,7 @@ def gather_evidence(db: Session, pair: TradingPair, snapshot: MarketSnapshot | N
 
     try:
         evidence["technical"] = technical_evidence(db, pair)
+        evidence["technical"]["primary_timeframe"] = timeframe
         primary = evidence["technical"]["timeframes"].get(timeframe) or next(
             (v for v in evidence["technical"]["timeframes"].values() if v.get("status") == "ok"), {}
         )
@@ -122,12 +123,34 @@ def _latest_snapshot(db: Session, pair_id) -> MarketSnapshot | None:
     )
 
 
-def analyze_candidate(db: Session, pair: TradingPair, timeframe: str) -> tuple[dict, list[AgentAnalysis]]:
+def analyze_candidate(
+    db: Session,
+    pair: TradingPair,
+    timeframe: str,
+    weights: dict | None = None,
+    min_confidence_trade_override: float | None = None,
+    rule_params: dict | None = None,
+) -> tuple[dict, list[AgentAnalysis]]:
     snapshot = _latest_snapshot(db, pair.id)
     evidence = gather_evidence(db, pair, snapshot, timeframe)
-    scores = scoring.compute_domain_scores(evidence)
-    weighted = scoring.weighted_total(scores)
+    scores = scoring.compute_domain_scores(evidence, rule_params=rule_params)
+    evidence["rule_params_used"] = rule_params or scoring.DEFAULT_RULE_PARAMS
+    weights = weights or scoring.DEFAULT_WEIGHTS
+    weighted = scoring.weighted_total(scores, weights)
     quality = scoring.evidence_quality(evidence)
+    evidence["weights_used"] = weights
+    evidence["min_confidence_trade_override"] = min_confidence_trade_override
+
+    try:
+        from app.services.agent_memory import inject_into_evidence
+
+        account = _planning_account(db)
+        evidence["memory"] = inject_into_evidence(
+            db, pair.symbol, planning_user_id=account.user_id if account else None
+        )
+    except Exception:
+        logger.exception("memory injection failed for %s", pair.symbol)
+        evidence["memory"] = {"recent_lessons": [], "self_stats": {}}
 
     interpretations: dict[str, AgentInterpretation] = {}
     interpretations["technical"] = _interpret("Technical Analysis Agent", evidence["technical"], scores.technical)
@@ -187,6 +210,10 @@ def decide(db: Session, pair: TradingPair, evidence: dict, timeframe: str, accou
         "min_confidence_watchlist": float(Decimal(str(settings.min_confidence_watchlist))),
         "min_confidence_trade": float(Decimal(str(settings.min_confidence_trade))),
     }
+    weights_used = evidence.get("weights_used") or scoring.DEFAULT_WEIGHTS
+    override_threshold = evidence.get("min_confidence_trade_override")
+    if override_threshold:
+        thresholds["min_confidence_trade"] = float(override_threshold)
     action = scoring.map_to_action(weighted, scores, thresholds, gate=gate)
 
     market_price = evidence["market"]["price"]
@@ -246,7 +273,15 @@ def decide(db: Session, pair: TradingPair, evidence: dict, timeframe: str, accou
             passed=True, warnings=["no trade execution required for this action"]
         )
 
-    confidence = scoring.confidence_score(weighted, quality)
+    past_performance = None
+    if account is not None:
+        try:
+            from app.services.performance import past_agent_performance
+
+            past_performance = past_agent_performance(db, account)
+        except Exception:
+            logger.exception("past performance lookup failed for %s", pair.symbol)
+    confidence = scoring.confidence_score(weighted, quality, past_performance=past_performance)
     if gate == "bearish":
         notes.append("reliable bearish agent verdicts capped the action level")
     for warning in validation.warnings:
@@ -360,7 +395,7 @@ def _build_recommendation(
             "domain": evidence["scores"],
             "weighted_total": evidence["weighted_total"],
             "evidence_quality": evidence["evidence_quality"],
-            "weights": scoring.DEFAULT_WEIGHTS,
+            "weights": evidence.get("weights_used", scoring.DEFAULT_WEIGHTS),
             "interpretations": evidence["interpretations"],
             "validation": validation.model_dump(mode="json"),
             "risk_checks": risk_plan_payload["checks"] if risk_plan_payload else {},
@@ -387,6 +422,16 @@ def _explanation(interpretation: dict | AgentInterpretation, evidence: dict) -> 
     if flags:
         summary += " Risk flags: " + "; ".join(flags)
     return summary
+
+
+def _planning_account(db: Session):
+    """Demo account used for risk planning — prefer the account that auto-trades."""
+    trading = db.scalar(
+        select(Account).where(Account.account_type == "demo", Account.auto_trade.is_(True)).limit(1)
+    )
+    if trading is not None:
+        return trading
+    return db.scalar(select(Account).where(Account.account_type == "demo").limit(1))
 
 
 def run_full_analysis(db: Session, timeframe: str = "4h", candidate_limit: int | None = None) -> dict:
@@ -421,7 +466,17 @@ def run_full_analysis(db: Session, timeframe: str = "4h", candidate_limit: int |
         }
 
     def node_analyze(state: GraphState) -> dict:
-        account = db.scalar(select(Account).where(Account.account_type == "demo"))
+        account = _planning_account(db)
+        weights, threshold_override = scoring.DEFAULT_WEIGHTS, None
+        rubric_params = None
+        if account is not None:
+            try:
+                from app.services.agent_runtime import get_rubric_params, get_strategy_weights
+
+                weights, threshold_override = get_strategy_weights(db, account.user_id)
+                rubric_params = get_rubric_params(db, account.user_id)
+            except Exception:
+                logger.exception("strategy weights lookup failed; using defaults")
         evidence_map: dict = {}
         errors: list[str] = list(state.get("errors", []))
         for candidate in state.get("candidates", []):
@@ -430,7 +485,14 @@ def run_full_analysis(db: Session, timeframe: str = "4h", candidate_limit: int |
                 errors.append(f"pair {candidate['pair_id']} not found")
                 continue
             try:
-                evidence, analyses = analyze_candidate(db, pair, timeframe)
+                evidence, analyses = analyze_candidate(
+                    db,
+                    pair,
+                    timeframe,
+                    weights=weights,
+                    min_confidence_trade_override=threshold_override,
+                    rule_params=rubric_params,
+                )
                 for analysis in analyses:
                     analysis.run_id = run.id
                     db.add(analysis)
@@ -442,7 +504,7 @@ def run_full_analysis(db: Session, timeframe: str = "4h", candidate_limit: int |
         return {"evidence_map": evidence_map, "errors": errors}
 
     def node_decide(state: GraphState) -> dict:
-        account = db.scalar(select(Account).where(Account.account_type == "demo"))
+        account = _planning_account(db)
         decisions: list[dict] = []
         errors: list[str] = list(state.get("errors", []))
         for candidate in state.get("candidates", []):

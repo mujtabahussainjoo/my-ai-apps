@@ -20,6 +20,7 @@ const ADVANCED_NAV: { href: string; label: string; badge?: string }[] = [
   { href: "/scanner", label: "Market Scanner" },
   { href: "/recommendations", label: "AI Recommendations" },
   { href: "/agents", label: "Agent Activity" },
+  { href: "/evolution", label: "Self-Evolution" },
   { href: "/charts", label: "Charts" },
   { href: "/positions", label: "Open Positions" },
   { href: "/history", label: "Trade History" },

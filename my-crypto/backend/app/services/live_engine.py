@@ -390,6 +390,13 @@ def _record_fill(db: Session, order: LiveOrder, response: dict) -> None:
     order.quote_amount = _q(_dec(filled) * _dec(price)) if price else None
     order.fee = fee_value
     order.filled_at = datetime.now(timezone.utc)
+    # Only sells close a round-trip; a buy fill is an entry, not a trade.
+    if order.side != OrderSide.sell:
+        return
+    basis = _avg_buy_basis(db, order)
+    entry = basis if basis is not None else _dec(price)
+    gross_pnl = _dec(filled) * (_dec(price) - entry)
+    net_pnl = gross_pnl - fee_value
     db.add(
         LiveTrade(
             account_id=order.account_id,
@@ -397,18 +404,68 @@ def _record_fill(db: Session, order: LiveOrder, response: dict) -> None:
             position_key=order.symbol,
             symbol=order.symbol,
             side=order.side,
-            entry_price=_dec(price),
+            entry_price=entry,
             exit_price=_dec(price),
             quantity_base=_dec(filled),
-            gross_pnl=ZERO,
+            gross_pnl=gross_pnl,
             fees=fee_value,
-            net_pnl=ZERO,
-            pnl_pct=ZERO,
+            net_pnl=net_pnl,
+            pnl_pct=(net_pnl / (entry * _dec(filled)) * 100) if entry > 0 and filled else ZERO,
             exit_reason=ExitReason.manual,
             opened_at=order.created_at,
             closed_at=datetime.now(timezone.utc),
         )
     )
+
+
+def _avg_buy_basis(db: Session, order: LiveOrder) -> Decimal | None:
+    """Average filled price of prior filled BUY orders for the same account/symbol."""
+    rows = (
+        db.execute(
+            select(LiveOrder.filled_price, LiveOrder.filled_quantity_base)
+            .where(
+                LiveOrder.account_id == order.account_id,
+                LiveOrder.symbol == order.symbol,
+                LiveOrder.side == OrderSide.buy,
+                LiveOrder.status == OrderStatus.filled,
+                LiveOrder.filled_price.isnot(None),
+            )
+            .order_by(LiveOrder.filled_at.asc())
+        )
+        .all()
+    )
+    if not rows:
+        return None
+    total_qty = sum((_dec(q) for _, q in rows), ZERO)
+    if total_qty <= 0:
+        return None
+    cost = sum((_dec(p) * _dec(q) for p, q in rows), ZERO)
+    return _q(cost / total_qty)
+
+
+def sync_open_live_orders(db: Session) -> dict:
+    orders = (
+        db.execute(
+            select(LiveOrder).where(
+                LiveOrder.status == OrderStatus.open,
+                LiveOrder.exchange_order_id.isnot(None),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    synced = 0
+    for order in orders:
+        before = order.status
+        try:
+            sync_order_status(db, order)
+        except Exception as exc:
+            logger.warning("live order sync failed for %s: %s", order.id, exc)
+            continue
+        if order.status != before:
+            synced += 1
+    db.commit()
+    return {"orders_checked": len(orders), "orders_updated": synced}
 
 
 def sync_order_status(db: Session, order: LiveOrder) -> LiveOrder:

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import (
     Account,
+    DemoOrder,
     DemoTrade,
     PortfolioSnapshot,
     TradeRecommendation,
@@ -55,6 +56,30 @@ def record_portfolio_snapshots(db: Session) -> dict:
         written += 1
     db.commit()
     return {"snapshots_written": written}
+
+
+def past_agent_performance(db: Session, account: Account, days: int = 30) -> dict:
+    """Win rate (0-1) and sample size of recent closed agent trades on the account.
+
+    Feeds scoring.calibration_bonus so confidence reflects realised results.
+    """
+    since = datetime.now(UTC) - timedelta(days=days)
+    pnls = (
+        db.execute(
+            select(DemoTrade.net_pnl).where(
+                DemoTrade.account_id == account.id,
+                DemoTrade.taken_by == "agent",
+                DemoTrade.closed_at >= since,
+            )
+        )
+        .scalars()
+        .all()
+    )
+    count = len(pnls)
+    if count == 0:
+        return {"win_rate": None, "count": 0}
+    wins = sum(1 for p in pnls if Decimal(str(p)) > 0)
+    return {"win_rate": wins / count, "count": count}
 
 
 def _realized_cumulative(db: Session, account: Account, trade_cls=DemoTrade) -> Decimal:
@@ -241,3 +266,57 @@ def _performance_by(db: Session, account: Account, key, trade_cls=DemoTrade) -> 
         entry["net_pnl"] = entry["net_pnl"].quantize(Decimal("0.01"))
         del entry["wins"]
     return sorted(grouped.values(), key=lambda e: e["net_pnl"], reverse=True)
+
+
+def slippage_report(db: Session, account: Account, trade_cls=DemoTrade) -> dict:
+    """Realized execution quality vs the signal plan.
+
+    For every executed trade that came from a recommendation, compares the
+    filled entry with the recommendation's planned entry (entry slippage)
+    and the realized exit with the planned take-profit (exit drift), in bps.
+    Positive entry slippage = filled higher than planned (costly for longs).
+    """
+    rows = (
+        db.execute(
+            select(trade_cls, DemoOrder.recommendation_id)
+            .join(DemoOrder, trade_cls.order_id == DemoOrder.id)
+            .where(
+                trade_cls.account_id == account.id,
+                DemoOrder.recommendation_id.isnot(None),
+            )
+            .order_by(trade_cls.closed_at.asc())
+        )
+        .all()
+    )
+    entry_slippages: list[Decimal] = []
+    exit_drifts: list[Decimal] = []
+    for trade, rec_id in rows:
+        rec = db.get(TradeRecommendation, rec_id)
+        if rec is None:
+            continue
+        filled_entry = Decimal(str(trade.entry_price))
+        if rec.entry_price and Decimal(str(rec.entry_price)) > 0:
+            entry_slippages.append(
+                (filled_entry - Decimal(str(rec.entry_price))) / Decimal(str(rec.entry_price)) * Decimal(10_000)
+            )
+        if rec.target_1 and trade.exit_reason and str(getattr(trade.exit_reason, "value", trade.exit_reason)) == "take_profit":
+            exit_drifts.append(
+                (Decimal(str(trade.exit_price)) - Decimal(str(rec.target_1))) / Decimal(str(rec.target_1)) * Decimal(10_000)
+            )
+
+    def _stats(values: list[Decimal]) -> dict:
+        if not values:
+            return {"count": 0}
+        ordered = sorted(values)
+        return {
+            "count": len(values),
+            "avg_bps": round(float(sum(values, ZERO) / Decimal(len(values))), 2),
+            "p50_bps": round(float(ordered[len(ordered) // 2]), 2),
+            "p95_bps": round(float(ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]), 2),
+        }
+
+    return {
+        "executed_with_signal": len(rows),
+        "entry_slippage": _stats(entry_slippages),
+        "exit_vs_target": _stats(exit_drifts),
+    }

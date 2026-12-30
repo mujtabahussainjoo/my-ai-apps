@@ -1,10 +1,9 @@
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
 
-from app.db.models import Cryptocurrency, MarketCandle, MarketSnapshot, TradingPair
+from app.db.models import Cryptocurrency, MarketCandle, TradingPair
 from app.services import market_data as md
 
 
@@ -49,7 +48,7 @@ class TestUpsertCandles:
         )
         db.add(pair)
         db.flush()
-        base = int(datetime(2026, 12, 20, tzinfo=timezone.utc).timestamp() * 1000)
+        base = int(datetime(2026, 12, 20, tzinfo=UTC).timestamp() * 1000)
         hour = 3600_000
         candles = [[base + i * hour, 100 + i, 101 + i, 99 + i, 100.5 + i, 1000 + i] for i in range(5)]
         assert md.upsert_candles(db, str(pair.id), "1h", candles) == 5
@@ -69,10 +68,53 @@ class TestUpsertCandles:
         )
         db.add(pair)
         db.flush()
-        now_ms = int((datetime.now(timezone.utc) - timedelta(minutes=10)).timestamp() * 1000)
+        now_ms = int((datetime.now(UTC) - timedelta(minutes=10)).timestamp() * 1000)
         md.upsert_candles(db, str(pair.id), "1h", [[now_ms, 1, 2, 0.5, 1.5, 10]])
         row = db.execute(select(MarketCandle)).scalars().first()
         assert row.closed is False
+
+
+class TestBackfillCandles:
+    def test_backfill_pages_and_upserts(self, db, clean_market_tables, monkeypatch):
+        pair = TradingPair(
+            exchange_id="binance", symbol="BFILL/USDT", base_symbol="BFILL", quote_symbol="USDT", is_eligible=True
+        )
+        db.add(pair)
+        db.commit()
+
+        hour = 3_600_000
+        start_ms = int(datetime(2026, 11, 1, tzinfo=UTC).timestamp() * 1000)
+        total = 1500  # forces at least 2 pages with batch_size=1000
+        all_candles = [[start_ms + i * hour, 100, 101, 99, 100.5, 10] for i in range(total)]
+        calls = []
+
+        class FakeExchange:
+            def fetch_ohlcv(self, symbol, timeframe, limit, since=None):
+                calls.append((symbol, timeframe, limit, since))
+                return [c for c in all_candles if c[0] >= since][:limit]
+
+        monkeypatch.setattr(md, "get_exchange", lambda: FakeExchange())
+        summary = md.backfill_candles(db, timeframe="1h", days=90, pair_limit=1, batch_size=1000)
+        assert summary["pairs"] == 1
+        assert summary["candles"] == total
+        assert summary["errors"] == 0
+        assert len(calls) >= 2
+        assert calls[0][2] == 1000  # batch size honored
+        rows = db.execute(
+            select(MarketCandle).where(MarketCandle.trading_pair_id == pair.id).order_by(MarketCandle.open_time)
+        ).scalars().all()
+        assert len(rows) == total
+        assert rows[0].open_time == datetime(2026, 11, 1)
+
+        # Re-run is idempotent (no duplicates).
+        summary2 = md.backfill_candles(db, timeframe="1h", days=90, pair_limit=1, batch_size=1000)
+        assert summary2["candles"] == total
+        rows2 = db.execute(select(MarketCandle).where(MarketCandle.trading_pair_id == pair.id)).scalars().all()
+        assert len(rows2) == total
+
+    def test_backfill_rejects_unknown_timeframe(self, db):
+        with pytest.raises(ValueError):
+            md.backfill_candles(db, timeframe="7h", days=1)
 
 
 def _fake_coin(id, symbol, name, rank, categories=None):

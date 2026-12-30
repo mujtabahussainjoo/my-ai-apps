@@ -105,6 +105,23 @@ class TestAnalyzePair:
         assert result.rel_volume is not None and result.rel_volume > 1.5
         assert result.notes
 
+    def test_breakout_implies_no_breakdown(self):
+        # Regression: breakdown was populated from breakout (copy-paste bug),
+        # marking every volume-confirmed breakout as a breakdown too.
+        df = build_uptrend_candles()
+        result = analyze_pair(df, "TEST/USDT", "1h")
+        if result.breakout:
+            assert result.breakdown is False
+
+    def test_downtrend_breakdown_not_breakout(self):
+        df = build_downtrend_candles()
+        # Force a volume spike on the last bar so breakdown volume check passes.
+        df = df.copy()
+        df.loc[df.index[-1], "volume"] = 4000.0
+        result = analyze_pair(df, "TEST/USDT", "1h")
+        if result.breakdown:
+            assert result.breakout is False
+
     def test_consolidation_detected(self):
         df = build_consolidation_candles()
         result = analyze_pair(df, "TEST/USDT", "1h")

@@ -56,6 +56,9 @@ class PositionOut(BaseModel):
     stop_loss: Decimal | None
     take_profit: Decimal | None
     realized_pnl: Decimal
+    mark_price: Decimal | None = None
+    value: Decimal | None = None
+    unrealized_pnl: Decimal | None = None
     recommendation_id: UUID | None
     taken_by: str = "manual"
     opened_at: datetime
